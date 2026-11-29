@@ -99,7 +99,7 @@ dependencies = [
 [[package]]
 name = "mu-console-protocol"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#3f5b0e717701da2e78fab35c94abbcb004dfcd1b"
+source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#d1a4d51c10e267265d5393e9eba1605f4c99ee7b"
 dependencies = [
  "postcard",
  "serde",

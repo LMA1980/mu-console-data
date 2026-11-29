@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use mu_console_protocol::dto::paths;
 use mu_console_protocol::{
     decode, encode, AbDeploySubView, Area, AreaBadges, AuthStatus, CdSubView, CiSubView,
-    CodecError, ConnState, DataEvent, DataSource, DialogModel, ModelRunnerSubView,
+    CodecError, ConnState, DataEvent, DataSource, DialogModel, LogSeverity, ModelRunnerSubView,
     ObservabilitySubView, PlatformSubView, RepoId, RepositorySubView, Selection, SubView,
     UiCommand, UiError, WorkerConfig, PROTOCOL_VERSION,
 };
@@ -118,6 +118,19 @@ enum Mode {
     Scenario,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ObsLogFilter {
+    query: Option<String>,
+    service: Option<String>,
+    severity: Option<LogSeverity>,
+}
+
+impl ObsLogFilter {
+    fn is_empty(&self) -> bool {
+        self.query.is_none() && self.service.is_none() && self.severity.is_none()
+    }
+}
+
 /// Data worker engine.
 #[derive(Debug)]
 pub struct Engine {
@@ -142,7 +155,7 @@ pub struct Engine {
     pending_select: Option<(u64, Selection)>,
     preferred_repo: Option<Selection>,
     obs_log_query_gen: u64,
-    active_obs_log_query: Option<String>,
+    active_obs_filter: ObsLogFilter,
     last_auth_login: Option<String>,
 }
 
@@ -176,7 +189,7 @@ impl Engine {
             pending_select: None,
             preferred_repo: None,
             obs_log_query_gen: 0,
-            active_obs_log_query: None,
+            active_obs_filter: ObsLogFilter::default(),
             last_auth_login: None,
         }
     }
@@ -266,19 +279,23 @@ impl Engine {
                     SubView::Observability(ObservabilitySubView::Logs)
                         | SubView::Ci(CiSubView::QueueLogs)
                 );
-                if is_log_subview && filter_q != self.active_obs_log_query {
+                if is_log_subview && filter_q != self.active_obs_filter.query {
                     self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
-                    self.active_obs_log_query.clone_from(&filter_q);
-                    if filter_q.is_none() {
-                        self.store.clear_active_log_query();
-                        if self.mode == Mode::Live
-                            && auth_has_policy(self.store.auth(), "obs:logs.read")
-                        {
-                            fx.push(Effect::ReadObsLogCacheLatest {
-                                limit: OBS_LOG_WINDOW_CAPACITY,
-                                gen: self.obs_log_query_gen,
-                            });
-                        }
+                    self.active_obs_filter.query.clone_from(&filter_q);
+                    let has_filter = !self.active_obs_filter.is_empty();
+                    self.store.begin_obs_filtered_query(
+                        self.active_obs_filter.service.clone(),
+                        self.active_obs_filter.severity,
+                        has_filter,
+                    );
+                    if !has_filter
+                        && self.mode == Mode::Live
+                        && auth_has_policy(self.store.auth(), "obs:logs.read")
+                    {
+                        fx.push(Effect::ReadObsLogCacheLatest {
+                            limit: OBS_LOG_WINDOW_CAPACITY,
+                            gen: self.obs_log_query_gen,
+                        });
                     }
                 }
                 if let Some(repo) = route.repo {
@@ -321,13 +338,76 @@ impl Engine {
             }
             UiCommand::SelectSubView(subview) => {
                 self.active_subview = Some(subview);
-                if self.active_obs_log_query.is_some() || self.store.is_active_log_query() {
+                if self.active_obs_filter.query.is_some()
+                    || (self.active_obs_filter.is_empty() && self.store.is_active_log_query())
+                {
                     self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
-                    self.active_obs_log_query = None;
+                    self.active_obs_filter.query = None;
                 }
-                self.store.clear_active_log_query();
+                let has_filter = !self.active_obs_filter.is_empty();
+                self.store.begin_obs_filtered_query(
+                    self.active_obs_filter.service.clone(),
+                    self.active_obs_filter.severity,
+                    has_filter,
+                );
                 if self.mode == Mode::Live {
                     self.fetch_subview(subview, None, &mut fx);
+                }
+            }
+            UiCommand::SetObsFilter { service, severity } => {
+                let svc = service
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if self.active_obs_filter.service != svc
+                    || self.active_obs_filter.severity != severity
+                {
+                    let svc_changed = self.active_obs_filter.service != svc;
+                    self.active_obs_filter.service = svc.clone();
+                    self.active_obs_filter.severity = severity;
+                    self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                    let has_filter = !self.active_obs_filter.is_empty();
+                    self.store.begin_obs_filtered_query(
+                        self.active_obs_filter.service.clone(),
+                        self.active_obs_filter.severity,
+                        has_filter,
+                    );
+                    if self.mode == Mode::Live {
+                        if has_filter {
+                            self.fetch(
+                                FetchKind::ObsLogsQueryPage {
+                                    query: self.active_obs_filter.query.clone(),
+                                    service: self.active_obs_filter.service.clone(),
+                                    severity: self.active_obs_filter.severity,
+                                    before: None,
+                                    limit: OBS_LOG_PAGE_SIZE,
+                                    gen: self.obs_log_query_gen,
+                                },
+                                &mut fx,
+                            );
+                        } else {
+                            if auth_has_policy(self.store.auth(), "obs:logs.read") {
+                                fx.push(Effect::ReadObsLogCacheLatest {
+                                    limit: OBS_LOG_WINDOW_CAPACITY,
+                                    gen: self.obs_log_query_gen,
+                                });
+                            }
+                            self.fetch(FetchKind::ObsLogs, &mut fx);
+                        }
+                        if svc_changed && auth_has_policy(self.store.auth(), "obs:traces.read") {
+                            if let Some(s) = svc {
+                                self.fetch(
+                                    FetchKind::ObsTracesFiltered {
+                                        service: s,
+                                        limit: 100,
+                                    },
+                                    &mut fx,
+                                );
+                            } else {
+                                self.fetch(FetchKind::ObsTraces, &mut fx);
+                            }
+                        }
+                    }
+                    self.flush_view_if_ready(now_ms, &mut fx);
                 }
             }
             UiCommand::Retry | UiCommand::ResetStream => self.retry(now_ms, &mut fx),
@@ -722,21 +802,22 @@ impl Engine {
                         if self.store.has_buffered_older_search_logs() {
                             self.store.step_search_window_older(OBS_LOG_PAGE_SIZE);
                             self.flush_view_if_ready(now_ms, &mut fx);
-                        } else if let (Some(query), Some(cursor)) = (
-                            self.active_obs_log_query.clone(),
-                            self.store.search_next_cursor(),
-                        ) {
-                            self.store.set_obs_loading_older(true);
-                            let gen = self.obs_log_query_gen;
-                            self.fetch(
-                                FetchKind::ObsLogsQueryPage {
-                                    query,
-                                    before: Some(cursor),
-                                    limit: OBS_LOG_PAGE_SIZE,
-                                    gen,
-                                },
-                                &mut fx,
-                            );
+                        } else if let Some(cursor) = self.store.search_next_cursor() {
+                            if !self.active_obs_filter.is_empty() {
+                                self.store.set_obs_loading_older(true);
+                                let gen = self.obs_log_query_gen;
+                                self.fetch(
+                                    FetchKind::ObsLogsQueryPage {
+                                        query: self.active_obs_filter.query.clone(),
+                                        service: self.active_obs_filter.service.clone(),
+                                        severity: self.active_obs_filter.severity,
+                                        before: Some(cursor),
+                                        limit: OBS_LOG_PAGE_SIZE,
+                                        gen,
+                                    },
+                                    &mut fx,
+                                );
+                            }
                         }
                     } else if let Some(before_key) = self.store.oldest_obs_log_key() {
                         self.store.set_obs_loading_older(true);
@@ -757,13 +838,15 @@ impl Engine {
                         if self.store.can_step_search_window_newer() {
                             self.store.step_search_window_newer(OBS_LOG_PAGE_SIZE);
                             self.flush_view_if_ready(now_ms, &mut fx);
-                        } else if let Some(query) = self.active_obs_log_query.clone() {
+                        } else if !self.active_obs_filter.is_empty() {
                             self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
                             self.store.set_obs_loading_newer(true);
                             let gen = self.obs_log_query_gen;
                             self.fetch(
                                 FetchKind::ObsLogsQueryPage {
-                                    query,
+                                    query: self.active_obs_filter.query.clone(),
+                                    service: self.active_obs_filter.service.clone(),
+                                    severity: self.active_obs_filter.severity,
                                     before: None,
                                     limit: OBS_LOG_PAGE_SIZE,
                                     gen,
@@ -788,10 +871,12 @@ impl Engine {
                     self.store.set_obs_loading_older(false);
                     self.store.set_obs_loading_newer(false);
                     if self.store.is_active_log_query() {
-                        if let Some(query) = self.active_obs_log_query.clone() {
+                        if !self.active_obs_filter.is_empty() {
                             self.fetch(
                                 FetchKind::ObsLogsQueryPage {
-                                    query,
+                                    query: self.active_obs_filter.query.clone(),
+                                    service: self.active_obs_filter.service.clone(),
+                                    severity: self.active_obs_filter.severity,
                                     before: None,
                                     limit: OBS_LOG_PAGE_SIZE,
                                     gen,
@@ -915,6 +1000,7 @@ impl Engine {
     fn fetch_permitted_bootstrap(&mut self, fx: &mut Vec<Effect>) {
         for kind in [
             FetchKind::ObsSubsystemStatus,
+            FetchKind::ObsSmartscape,
             FetchKind::Repos,
             FetchKind::ClusterNodes,
             FetchKind::CiQueue,
@@ -930,17 +1016,19 @@ impl Engine {
     }
 
     fn fetch_obs_logs_or_sanitized_query(&mut self, filter: Option<&str>, fx: &mut Vec<Effect>) {
-        if let Some(q) = filter
+        let next_q = filter
             .map(sanitize_obs_log_search_query)
-            .filter(|s| !s.is_empty())
-        {
-            if self.active_obs_log_query.as_deref() != Some(q.as_str()) {
-                self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
-                self.active_obs_log_query = Some(q.clone());
-            }
+            .filter(|s| !s.is_empty());
+        if self.active_obs_filter.query != next_q {
+            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+            self.active_obs_filter.query = next_q;
+        }
+        if !self.active_obs_filter.is_empty() {
             self.fetch(
                 FetchKind::ObsLogsQueryPage {
-                    query: q,
+                    query: self.active_obs_filter.query.clone(),
+                    service: self.active_obs_filter.service.clone(),
+                    severity: self.active_obs_filter.severity,
                     before: None,
                     limit: OBS_LOG_PAGE_SIZE,
                     gen: self.obs_log_query_gen,
@@ -948,10 +1036,6 @@ impl Engine {
                 fx,
             );
         } else {
-            if self.active_obs_log_query.is_some() {
-                self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
-                self.active_obs_log_query = None;
-            }
             self.store.clear_active_log_query();
             if auth_has_policy(self.store.auth(), "obs:logs.read") {
                 self.fetch(FetchKind::ObsLogs, fx);
@@ -1035,7 +1119,17 @@ impl Engine {
             }
             SubView::Observability(ObservabilitySubView::PurePath) => {
                 self.fetch(FetchKind::CiQueue, fx);
-                self.fetch(FetchKind::ObsTraces, fx);
+                if let Some(svc) = self.active_obs_filter.service.clone() {
+                    self.fetch(
+                        FetchKind::ObsTracesFiltered {
+                            service: svc,
+                            limit: 100,
+                        },
+                        fx,
+                    );
+                } else {
+                    self.fetch(FetchKind::ObsTraces, fx);
+                }
             }
             SubView::Observability(ObservabilitySubView::ProblemsSlos) => {
                 self.fetch(FetchKind::ObsProblems, fx);
@@ -1218,7 +1312,7 @@ impl Engine {
             }
         }
         let gained_policy = |p: &str| !prev_allowed || !prev_policies.iter().any(|x| x == p);
-        let bootstrap: [(&[&str], FetchKind); 9] = [
+        let bootstrap: [(&[&str], FetchKind); 10] = [
             (
                 &[
                     "system:status.read",
@@ -1227,6 +1321,7 @@ impl Engine {
                 ],
                 FetchKind::ObsSubsystemStatus,
             ),
+            (&["obs:smartscape.read"], FetchKind::ObsSmartscape),
             (
                 &["ci:repos.public.read", "ci:repos.private.read"],
                 FetchKind::Repos,
@@ -1316,10 +1411,12 @@ impl Engine {
             return;
         }
         if refresh.obs {
-            if let Some(query) = self.active_obs_log_query.clone() {
+            if !self.active_obs_filter.is_empty() {
                 self.push_unique_fetch(
                     FetchKind::ObsLogsQueryPage {
-                        query,
+                        query: self.active_obs_filter.query.clone(),
+                        service: self.active_obs_filter.service.clone(),
+                        severity: self.active_obs_filter.severity,
                         before: None,
                         limit: OBS_LOG_PAGE_SIZE,
                         gen: self.obs_log_query_gen,
@@ -1329,7 +1426,17 @@ impl Engine {
             } else {
                 self.push_unique_fetch(FetchKind::ObsLogs, fx);
             }
-            self.push_unique_fetch(FetchKind::ObsTraces, fx);
+            if let Some(svc) = self.active_obs_filter.service.clone() {
+                self.push_unique_fetch(
+                    FetchKind::ObsTracesFiltered {
+                        service: svc,
+                        limit: 100,
+                    },
+                    fx,
+                );
+            } else {
+                self.push_unique_fetch(FetchKind::ObsTraces, fx);
+            }
             self.push_unique_fetch(FetchKind::ObsProblems, fx);
             self.push_unique_fetch(FetchKind::ObsMetrics, fx);
         }
@@ -1484,6 +1591,9 @@ impl Engine {
             FetchKind::ObsSmartscape => paths::OBS_SMARTSCAPE.to_owned(),
             FetchKind::ObsProblems => paths::OBS_PROBLEMS.to_owned(),
             FetchKind::ObsTraces => paths::OBS_TRACES.to_owned(),
+            FetchKind::ObsTracesFiltered { service, limit } => {
+                paths::obs_traces_filtered(Some(service), *limit)
+            }
             FetchKind::ObsTraceDetail(id) => paths::obs_trace(id),
             FetchKind::ObsLogs => paths::obs_logs_page(None, OBS_LOG_PAGE_SIZE),
             FetchKind::ObsLogsOlder { before, limit, .. } => {
@@ -1501,10 +1611,18 @@ impl Engine {
             FetchKind::ObsLogsQuery(q) => paths::obs_logs_query(q, OBS_LOG_PAGE_SIZE),
             FetchKind::ObsLogsQueryPage {
                 query,
+                service,
+                severity,
                 before,
                 limit,
                 ..
-            } => paths::obs_logs_query_page(query, before.as_deref(), *limit),
+            } => paths::obs_logs_filtered(
+                query.as_deref(),
+                service.as_deref(),
+                *severity,
+                before.as_deref(),
+                *limit,
+            ),
             FetchKind::MrStatus => paths::MR_STATUS.to_owned(),
             FetchKind::MrConnection => paths::MR_CONNECTION.to_owned(),
             FetchKind::AuthSession => paths::AUTH_SESSION.to_owned(),
@@ -1765,6 +1883,7 @@ impl Engine {
                         | FetchKind::ObsSmartscape
                         | FetchKind::ObsProblems
                         | FetchKind::ObsTraces
+                        | FetchKind::ObsTracesFiltered { .. }
                         | FetchKind::ObsTraceDetail(_)
                         | FetchKind::ObsLogs
                         | FetchKind::ObsLogsOlder { .. }
@@ -1926,7 +2045,7 @@ impl Engine {
             FetchKind::AuthUpdateRoleFolioIndex(_) => {
                 self.fetch(FetchKind::AuthSession, &mut fx);
             }
-            FetchKind::ObsTraces => {
+            FetchKind::ObsTraces | FetchKind::ObsTracesFiltered { .. } => {
                 let first_empty_tid = self
                     .store
                     .view()
@@ -2278,13 +2397,53 @@ impl Engine {
                         Some(SubView::Observability(ObservabilitySubView::Logs))
                     ) {
                         polled = true;
-                        self.fetch(FetchKind::ObsLogs, &mut fx);
+                        if !self.active_obs_filter.is_empty() {
+                            let win = &self.store.view().observe.log_window;
+                            if self.store.obs_window_start_index() == 0
+                                && !win.loading_older
+                                && !win.loading_newer
+                            {
+                                self.fetch(
+                                    FetchKind::ObsLogsQueryPage {
+                                        query: self.active_obs_filter.query.clone(),
+                                        service: self.active_obs_filter.service.clone(),
+                                        severity: self.active_obs_filter.severity,
+                                        before: None,
+                                        limit: OBS_LOG_PAGE_SIZE,
+                                        gen: self.obs_log_query_gen,
+                                    },
+                                    &mut fx,
+                                );
+                            }
+                        } else {
+                            self.fetch(FetchKind::ObsLogs, &mut fx);
+                        }
                         self.fetch(FetchKind::CiQueue, &mut fx);
                     } else if matches!(self.active_subview, Some(SubView::Ci(CiSubView::QueueLogs)))
                     {
                         polled = true;
                         if auth_has_policy(self.store.auth(), "obs:logs.read") {
-                            self.fetch(FetchKind::ObsLogs, &mut fx);
+                            if !self.active_obs_filter.is_empty() {
+                                let win = &self.store.view().observe.log_window;
+                                if self.store.obs_window_start_index() == 0
+                                    && !win.loading_older
+                                    && !win.loading_newer
+                                {
+                                    self.fetch(
+                                        FetchKind::ObsLogsQueryPage {
+                                            query: self.active_obs_filter.query.clone(),
+                                            service: self.active_obs_filter.service.clone(),
+                                            severity: self.active_obs_filter.severity,
+                                            before: None,
+                                            limit: OBS_LOG_PAGE_SIZE,
+                                            gen: self.obs_log_query_gen,
+                                        },
+                                        &mut fx,
+                                    );
+                                }
+                            } else {
+                                self.fetch(FetchKind::ObsLogs, &mut fx);
+                            }
                         }
                         self.fetch(FetchKind::CiQueue, &mut fx);
                     }
@@ -2453,9 +2612,9 @@ fn can_fetch_for_auth(
         FetchKind::RegCasStatus => auth_has_policy(auth, "reg:cas.read"),
         FetchKind::ObsSmartscape => auth_has_policy(auth, "obs:smartscape.read"),
         FetchKind::ObsProblems => auth_has_policy(auth, "obs:problems.read"),
-        FetchKind::ObsTraces | FetchKind::ObsTraceDetail(_) => {
-            auth_has_policy(auth, "obs:traces.read")
-        }
+        FetchKind::ObsTraces
+        | FetchKind::ObsTracesFiltered { .. }
+        | FetchKind::ObsTraceDetail(_) => auth_has_policy(auth, "obs:traces.read"),
         FetchKind::ObsLogs
         | FetchKind::ObsLogsOlder { .. }
         | FetchKind::ObsLogsQuery(_)

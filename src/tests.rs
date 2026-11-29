@@ -3767,19 +3767,20 @@ fn obs_logs_sliding_window_cache_first_paging_sse_freeze_stale_gen_and_auth_scru
         "Log sequence #1200"
     );
 
-    // Cache-first hit scrolling DOWN into already-cached rows [700..=501] -> zero Fetch, window advances to 200.
+    // Cache-first hit scrolling DOWN into already-cached rows [700..=201] -> zero Fetch, window advances to 500.
     let _ = eng.handle(UiCommand::LoadOlderObsLogs, 70);
-    let cache_hit_older_fx = eng.on_obs_log_cache_older(0, mk_cached_page(700, 200), 1200, 75);
+    let cache_hit_older_fx =
+        eng.on_obs_log_cache_older(0, mk_cached_page(700, OBS_LOG_PAGE_SIZE), 1200, 75);
     assert!(!cache_hit_older_fx
         .iter()
         .any(|e| matches!(e, Effect::Fetch { .. })));
     assert_eq!(eng.store().view().observe.logs.len(), 500);
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        200
+        500
     );
     let visible_top_msg = eng.store().view().observe.logs[0].message.clone();
-    assert_eq!(visible_top_msg, "Log sequence #1000");
+    assert_eq!(visible_top_msg, "Log sequence #700");
 
     // 5. SSE live arrival while scrolled down freezes visible window and increments pending_live_count.
     let sse_live = concat!(
@@ -3794,7 +3795,7 @@ fn obs_logs_sliding_window_cache_first_paging_sse_freeze_stale_gen_and_auth_scru
     assert_eq!(eng.store().view().observe.log_window.pending_live_count, 1);
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        201
+        501
     );
 
     // JumpToLatestObsLogs resets scroll window back to head.
@@ -3855,7 +3856,9 @@ fn obs_logs_sliding_window_cache_first_paging_sse_freeze_stale_gen_and_auth_scru
     // Late arrival for q2 first, then stale arrival for q1 -> q1 must not overwrite q2!
     let _ = eng.on_fetch(
         &FetchKind::ObsLogsQueryPage {
-            query: "second".into(),
+            query: Some("second".into()),
+            service: None,
+            severity: None,
             before: None,
             limit: OBS_LOG_PAGE_SIZE,
             gen: q2_gen,
@@ -3865,7 +3868,9 @@ fn obs_logs_sliding_window_cache_first_paging_sse_freeze_stale_gen_and_auth_scru
     );
     let _ = eng.on_fetch(
         &FetchKind::ObsLogsQueryPage {
-            query: "first".into(),
+            query: Some("first".into()),
+            service: None,
+            severity: None,
             before: None,
             limit: OBS_LOG_PAGE_SIZE,
             gen: q1_gen,
@@ -4064,7 +4069,7 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
             _ => None,
         })
         .expect("ObsLogsQueryPage emitted");
-    assert_eq!(q_sanitized, "-check -locked drop foo bar");
+    assert_eq!(q_sanitized, Some("-check -locked drop foo bar".into()));
 
     // Empty-after-sanitization query exits active search cleanly instead of triggering HTTP 400.
     let empty_route = Route {
@@ -4082,7 +4087,7 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
         }
     )));
 
-    // 2. Multi-page active search: 4 x 200-entry pages (seqs 800..=1).
+    // 2. Multi-page active search with 500-entry pages: 3 x 500-entry pages (seqs 1500..=1).
     let search_route = Route {
         area: Area::Observability,
         subview: SubView::Observability(ObservabilitySubView::Logs),
@@ -4094,10 +4099,14 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
         .iter()
         .find_map(|e| match e {
             Effect::Fetch {
-                kind: FetchKind::ObsLogsQueryPage { query, gen, .. },
+                kind:
+                    FetchKind::ObsLogsQueryPage {
+                        query, limit, gen, ..
+                    },
                 ..
             } => {
-                assert_eq!(query, "-check");
+                assert_eq!(query.as_deref(), Some("-check"));
+                assert_eq!(*limit, 500);
                 Some(*gen)
             }
             _ => None,
@@ -4105,10 +4114,12 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
         .expect("sanitized search fetch");
     assert!(s_gen > q_gen);
 
-    let p1 = synthetic_obs_logs_json(800, 200, Some("c601"), true, 1000);
+    let p1 = synthetic_obs_logs_json(1500, 500, Some("c1001"), true, 2000);
     let _ = eng.on_fetch(
         &FetchKind::ObsLogsQueryPage {
-            query: "-check".into(),
+            query: Some("-check".into()),
+            service: None,
+            severity: None,
             before: None,
             limit: OBS_LOG_PAGE_SIZE,
             gen: s_gen,
@@ -4116,16 +4127,13 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
         Ok(p1),
         35,
     );
-    assert_eq!(eng.store().view().observe.logs.len(), 200);
+    assert_eq!(eng.store().view().observe.logs.len(), 500);
     assert_eq!(eng.store().view().observe.log_window.window_start_index, 0);
 
-    for (step_idx, (start_seq, prev_cursor, next_cursor, t_ms)) in [
-        (600, "c601", "c401", 40_u64),
-        (400, "c401", "c201", 50_u64),
-        (200, "c201", "c1", 60_u64),
-    ]
-    .into_iter()
-    .enumerate()
+    for (step_idx, (start_seq, prev_cursor, next_cursor, t_ms)) in
+        [(1000, "c1001", "c501", 40_u64), (500, "c501", "c1", 50_u64)]
+            .into_iter()
+            .enumerate()
     {
         let older_fx = eng.handle(UiCommand::LoadOlderObsLogs, t_ms);
         assert!(
@@ -4142,10 +4150,12 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
             "page {} must fetch before={prev_cursor}",
             step_idx + 2
         );
-        let page_json = synthetic_obs_logs_json(start_seq, 200, Some(next_cursor), true, 1000);
+        let page_json = synthetic_obs_logs_json(start_seq, 500, Some(next_cursor), true, 2000);
         let _ = eng.on_fetch(
             &FetchKind::ObsLogsQueryPage {
-                query: "-check".into(),
+                query: Some("-check".into()),
+                service: None,
+                severity: None,
                 before: Some(prev_cursor.into()),
                 limit: OBS_LOG_PAGE_SIZE,
                 gen: s_gen,
@@ -4155,11 +4165,11 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
         );
     }
 
-    // Archive now holds 800 rows; visible window is [300..800] -> seqs 500..=1.
+    // Archive now holds 1500 rows; visible window is [1000..1500] -> seqs 500..=1.
     assert_eq!(eng.store().view().observe.logs.len(), 500);
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        300
+        1000
     );
     assert_eq!(
         eng.store().view().observe.logs[0].message,
@@ -4168,17 +4178,17 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
     assert!(eng.store().view().observe.log_window.has_newer);
     assert!(eng.store().view().observe.log_window.has_older);
 
-    // 3. LoadNewerObsLogs steps in-memory (300 -> 100 -> 0) WITHOUT issuing before=None wipes!
+    // 3. LoadNewerObsLogs steps in-memory (1000 -> 500 -> 0) WITHOUT issuing before=None wipes!
     let _ = eng.tick(120);
     let up1_fx = eng.handle(UiCommand::LoadNewerObsLogs, 230);
     assert!(!up1_fx.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        100
+        500
     );
     assert_eq!(
         eng.store().view().observe.logs[0].message,
-        "Log sequence #700"
+        "Log sequence #1000"
     );
     assert!(eng.store().view().observe.log_window.has_newer);
     assert!(eng.store().view().observe.log_window.has_older);
@@ -4188,7 +4198,7 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
     assert_eq!(eng.store().view().observe.log_window.window_start_index, 0);
     assert_eq!(
         eng.store().view().observe.logs[0].message,
-        "Log sequence #800"
+        "Log sequence #1500"
     );
     assert!(!eng.store().view().observe.log_window.has_newer);
     assert!(eng.store().view().observe.log_window.has_older);
@@ -4198,18 +4208,18 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
     assert!(!down1_fx.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        200
+        500
     );
     assert_eq!(
         eng.store().view().observe.logs[0].message,
-        "Log sequence #600"
+        "Log sequence #1000"
     );
 
     let down2_fx = eng.handle(UiCommand::LoadOlderObsLogs, 560);
     assert!(!down2_fx.iter().any(|e| matches!(e, Effect::Fetch { .. })));
     assert_eq!(
         eng.store().view().observe.log_window.window_start_index,
-        300
+        1000
     );
 
     let down3_fx = eng.handle(UiCommand::LoadOlderObsLogs, 670);
@@ -4245,7 +4255,9 @@ fn obs_logs_active_search_bidirectional_paging_sanitization_and_http_error_clean
 
     let err_fx = eng.on_fetch(
         &FetchKind::ObsLogsQueryPage {
-            query: "badquery".into(),
+            query: Some("badquery".into()),
+            service: None,
+            severity: None,
             before: None,
             limit: OBS_LOG_PAGE_SIZE,
             gen: err_gen,
@@ -4966,4 +4978,172 @@ fn unredacted_read_log_normalization_and_reactive_elevation_expiry_transitions()
             .as_deref(),
         Some("Failed probe at /var/lib/muregist/cas/blobs")
     );
+}
+
+#[test]
+fn server_side_obs_service_severity_filter_known_services_and_sse_rest_dedup() {
+    assert_eq!(OBS_LOG_PAGE_SIZE, 500);
+
+    let mut eng = Engine::new(205);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    let _ = resolve_operator_session(&mut eng, 5);
+
+    // Seed Smartscape services so known_services has full catalog even after filtered log fetch.
+    let smartscape_json = r#"{
+        "hosts": [
+            {"id": "host-node-a", "label": "node-a", "healthy": true}
+        ],
+        "services": [
+            {"id": "svc-reg", "label": "mu-registry", "healthy": true},
+            {"id": "svc-ctrl", "label": "mu-ci-controller", "healthy": true},
+            {"id": "svc-worker", "label": "mu-ci-worker", "healthy": true}
+        ],
+        "edges": []
+    }"#;
+    let _ = eng.on_fetch(&FetchKind::ObsSmartscape, Ok(smartscape_json.into()), 10);
+    assert_eq!(
+        eng.store().view().observe.known_services,
+        vec![
+            "mu-ci-controller".to_string(),
+            "mu-ci-worker".to_string(),
+            "mu-registry".to_string(),
+        ]
+    );
+
+    // Synthetic SSE log entry (no server dedup_hash / line_no = 0) arrives before REST head fetch.
+    let sse_chunk = concat!(
+        "event: log_entry\n",
+        "data: {\"timestamp_ms\":1795932400213,\"severity\":\"INFO\",\"service\":\"mu-registry\",\"trace_id\":\"tr-dup-sse\",\"body\":\"MuRegist audit event: canary.bundle.upload\"}\n\n"
+    );
+    let _ = eng.on_stream_chunk(StreamId::Obs, sse_chunk.as_bytes(), 12);
+    assert_eq!(eng.store().view().observe.logs.len(), 1);
+
+    // REST ObsLogs page arrives containing the SAME record with server-assigned dedup_hash & line_no -> no duplicate!
+    let rest_head = r#"{
+        "logs":[
+            {"timestamp_unix_nano":1795932400213000123,"timestamp_ms":1795932400213,"severity_text":"INFO","service_name":"mu-registry","trace_id":"tr-dup-sse","body":"MuRegist audit event: canary.bundle.upload","line_no":7,"dedup_hash":424242}
+        ],
+        "next_cursor":"1795932400213000123:7:424242",
+        "has_more":true,
+        "total_matched":1000
+    }"#;
+    let _ = eng.on_fetch(&FetchKind::ObsLogs, Ok(rest_head.into()), 15);
+    assert_eq!(
+        eng.store()
+            .view()
+            .observe
+            .logs
+            .iter()
+            .filter(|l| l.trace_id == "tr-dup-sse")
+            .count(),
+        1,
+        "server-hashed REST log must replace matching synthetic SSE entry without duplication"
+    );
+
+    // UiCommand::SetObsFilter dispatches server-filtered 500-line query and PurePath trace query.
+    let filter_fx = eng.handle(
+        UiCommand::SetObsFilter {
+            service: Some("mu-registry".into()),
+            severity: Some(LogSeverity::Warn),
+        },
+        20,
+    );
+    let (url, f_gen) = filter_fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::Fetch {
+                kind:
+                    FetchKind::ObsLogsQueryPage {
+                        query,
+                        service,
+                        severity,
+                        before,
+                        limit,
+                        gen,
+                    },
+                url,
+            } => {
+                assert_eq!(*query, None);
+                assert_eq!(service.as_deref(), Some("mu-registry"));
+                assert_eq!(*severity, Some(LogSeverity::Warn));
+                assert_eq!(*before, None);
+                assert_eq!(*limit, 500);
+                Some((url.clone(), *gen))
+            }
+            _ => None,
+        })
+        .expect("SetObsFilter must trigger ObsLogsQueryPage");
+    assert!(url.ends_with("/api/obs/v1/logs?service=mu-registry&severity=warn&limit=500"));
+    assert!(filter_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsTracesFiltered { service, limit: 100 },
+            url,
+        } if service == "mu-registry" && url.ends_with("/api/obs/v1/traces?service=mu-registry&limit=100")
+    )));
+
+    let mut filtered_items = Vec::with_capacity(500);
+    for i in 0..500_u64 {
+        let seq = 836 - i;
+        let ts = 1_795_000_000_000_u64 + seq * 1_000;
+        filtered_items.push(format!(
+            "{{\"timestamp_unix_nano\":{},\"timestamp_ms\":{ts},\"trace_id\":\"tr-reg-{seq}\",\"severity_text\":\"WARN\",\"service_name\":\"mu-registry\",\"body\":\"reg warn #{seq}\",\"line_no\":{seq},\"dedup_hash\":{}}}",
+            ts * 1_000_000,
+            seq + 10_000
+        ));
+    }
+    let page1_json = format!(
+        "{{\"logs\":[{}],\"next_cursor\":\"c336\",\"has_more\":true,\"total_matched\":836}}",
+        filtered_items.join(",")
+    );
+    let _ = eng.on_fetch(
+        &FetchKind::ObsLogsQueryPage {
+            query: None,
+            service: Some("mu-registry".into()),
+            severity: Some(LogSeverity::Warn),
+            before: None,
+            limit: OBS_LOG_PAGE_SIZE,
+            gen: f_gen,
+        },
+        Ok(page1_json),
+        25,
+    );
+
+    let view = eng.store().view();
+    assert_eq!(view.observe.logs.len(), 500);
+    assert_eq!(view.observe.log_window.total_matched, Some(836));
+    assert_eq!(
+        view.observe.log_window.active_service.as_deref(),
+        Some("mu-registry")
+    );
+    assert_eq!(
+        view.observe.log_window.active_severity,
+        Some(LogSeverity::Warn)
+    );
+    assert!(view.observe.log_window.has_older);
+    // All 3 cluster services remain in known_services despite filtered 500-row log buffer!
+    assert_eq!(
+        view.observe.known_services,
+        vec![
+            "mu-ci-controller".to_string(),
+            "mu-ci-worker".to_string(),
+            "mu-registry".to_string(),
+        ]
+    );
+
+    // LoadOlderObsLogs preserves service + severity in next cursor request.
+    let older_fx = eng.handle(UiCommand::LoadOlderObsLogs, 30);
+    assert!(older_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogsQueryPage {
+                service: Some(s),
+                severity: Some(LogSeverity::Warn),
+                before: Some(b),
+                limit: 500,
+                ..
+            },
+            ..
+        } if s == "mu-registry" && b == "c336"
+    )));
 }

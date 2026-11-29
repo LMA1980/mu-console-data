@@ -266,6 +266,9 @@ pub struct Store {
     session_refresh_pending: bool,
     pending_unredacted_refresh: UnredactedRefreshMask,
     active_log_query: bool,
+    known_obs_services: BTreeSet<String>,
+    active_obs_service: Option<String>,
+    active_obs_severity: Option<LogSeverity>,
     /// Offline snapshot shown until live data arrives.
     offline: Option<(u64, ViewModel)>,
     loaded: bool,
@@ -1021,6 +1024,7 @@ fn default_observe() -> ObserveView {
             },
         ],
         log_window: ObsLogWindowMeta::default(),
+        known_services: Vec::new(),
         metrics: vec![
             HardwareMetricSeries {
                 service: "k3-kernels-rvv".into(),
@@ -1802,6 +1806,7 @@ impl Store {
             self.sandboxes.clear();
             self.registry = RegistryView::default();
             self.observe = ObserveView::default();
+            self.known_obs_services.clear();
             self.live_obs_logs.clear();
             had_data |= self.scrub_obs_log_window_state();
             self.live_obs_metrics.clear();
@@ -1933,6 +1938,7 @@ impl Store {
         }
         if !can_obs_area {
             scrubbed |= reset_default_if(&mut self.observe);
+            scrubbed |= clear_set_if(&mut self.known_obs_services);
             scrubbed |= clear_vec_if(&mut self.live_obs_logs);
             scrubbed |= self.scrub_obs_log_window_state();
             scrubbed |= clear_vec_if(&mut self.live_obs_metrics);
@@ -2065,8 +2071,13 @@ impl Store {
 
     /// Clear any active log search query and restore the live logs view.
     pub fn clear_active_log_query(&mut self) {
-        if self.active_log_query {
+        if self.active_log_query
+            || self.active_obs_service.is_some()
+            || self.active_obs_severity.is_some()
+        {
             self.active_log_query = false;
+            self.active_obs_service = None;
+            self.active_obs_severity = None;
             self.search_archive_logs.clear();
             self.search_archive_base_index = 0;
             self.search_window_logs.clear();
@@ -2074,6 +2085,8 @@ impl Store {
             self.search_has_more = false;
             self.search_total_matched = None;
             self.observe.log_window.search_active = false;
+            self.observe.log_window.active_service = None;
+            self.observe.log_window.active_severity = None;
             self.observe.log_window.window_start_index = 0;
             self.observe.log_window.has_newer = false;
             self.observe.log_window.pending_live_count = 0;
@@ -2083,6 +2096,58 @@ impl Store {
             if self.source == DataSource::Live {
                 self.refresh_live_logs();
             }
+        }
+    }
+
+    /// Synchronize active server-side Observability filters (`service`, `severity`, query)
+    /// and reset the visible page cursor while a new filtered page loads.
+    pub fn begin_obs_filtered_query(
+        &mut self,
+        service: Option<String>,
+        severity: Option<LogSeverity>,
+        has_any_filter: bool,
+    ) {
+        self.active_obs_service = service;
+        self.active_obs_severity = severity;
+        if self.source != DataSource::Live {
+            self.observe.log_window.active_service = self.active_obs_service.clone();
+            self.observe.log_window.active_severity = self.active_obs_severity;
+            self.dirty = true;
+            return;
+        }
+        if has_any_filter {
+            self.active_log_query = true;
+            self.search_archive_logs.clear();
+            self.search_archive_base_index = 0;
+            self.search_window_logs.clear();
+            self.search_next_cursor = None;
+            self.search_has_more = false;
+            self.search_total_matched = None;
+            self.observe.logs.clear();
+            self.observe.log_window = ObsLogWindowMeta {
+                window_start_index: 0,
+                cached_total: 0,
+                total_matched: None,
+                has_older: false,
+                has_newer: false,
+                loading_older: true,
+                loading_newer: false,
+                search_active: true,
+                pending_live_count: 0,
+                active_service: self.active_obs_service.clone(),
+                active_severity: self.active_obs_severity,
+            };
+            self.dirty = true;
+        } else {
+            self.clear_active_log_query();
+        }
+    }
+
+    fn record_known_obs_service(&mut self, svc: &str) {
+        let trimmed = svc.trim();
+        if !trimmed.is_empty() && self.known_obs_services.insert(trimmed.to_owned()) {
+            self.observe.known_services = self.known_obs_services.iter().cloned().collect();
+            self.dirty = true;
         }
     }
 
@@ -2141,6 +2206,8 @@ impl Store {
             changed = true;
         }
         changed |= clear_opt_if(&mut self.search_total_matched);
+        changed |= clear_opt_if(&mut self.active_obs_service);
+        changed |= clear_opt_if(&mut self.active_obs_severity);
         if self.active_log_query {
             self.active_log_query = false;
             changed = true;
@@ -2570,6 +2637,7 @@ impl Store {
             entry.recompute_fallback_hash();
         }
         entry.refresh_key();
+        self.record_known_obs_service(&entry.service);
         Some(is_dstate_alert)
     }
 
@@ -2994,6 +3062,11 @@ impl Store {
                     .collect();
                 if self.source == DataSource::Live {
                     if !mapped_nodes.is_empty() {
+                        for n in &mapped_nodes {
+                            if !matches!(n.layer, SmartscapeLayer::Host) {
+                                self.record_known_obs_service(&n.label);
+                            }
+                        }
                         self.live_smartscape_nodes = mapped_nodes;
                     }
                     if !mapped_edges.is_empty() {
@@ -3002,6 +3075,11 @@ impl Store {
                     self.refresh_live_smartscape();
                 } else {
                     if !mapped_nodes.is_empty() {
+                        for n in &mapped_nodes {
+                            if !matches!(n.layer, SmartscapeLayer::Host) {
+                                self.record_known_obs_service(&n.label);
+                            }
+                        }
                         self.observe.smartscape_nodes = mapped_nodes;
                     }
                     if !mapped_edges.is_empty() {
@@ -3082,10 +3160,17 @@ impl Store {
                 self.loaded = true;
                 self.ensure_aux_defaults();
                 if !list.is_empty() {
-                    self.observe.traces = list
+                    let mapped: Vec<PurePathTrace> = list
                         .into_iter()
                         .map(|d| trace_from_dto(d, &self.auth))
                         .collect();
+                    for tr in &mapped {
+                        self.record_known_obs_service(&tr.root_service);
+                        for sp in &tr.spans {
+                            self.record_known_obs_service(&sp.service);
+                        }
+                    }
+                    self.observe.traces = mapped;
                 }
                 true
             }
@@ -3094,6 +3179,10 @@ impl Store {
                 self.ensure_aux_defaults();
                 let correlated = std::mem::take(&mut d.correlated_logs);
                 let trace = trace_from_dto(d, &self.auth);
+                self.record_known_obs_service(&trace.root_service);
+                for sp in &trace.spans {
+                    self.record_known_obs_service(&sp.service);
+                }
                 if let Some(slot) = self
                     .observe
                     .traces
@@ -3345,12 +3434,18 @@ impl Store {
                     .collect();
                 if self.source == DataSource::Live {
                     if !mapped.is_empty() {
+                        for m in &mapped {
+                            self.record_known_obs_service(&m.service);
+                        }
                         self.live_obs_metrics = mapped;
                     }
                     self.refresh_live_metrics();
                     self.refresh_live_logs();
                     self.refresh_live_smartscape();
                 } else if !mapped.is_empty() {
+                    for m in &mapped {
+                        self.record_known_obs_service(&m.service);
+                    }
                     self.observe.metrics = mapped;
                 }
                 true
@@ -3378,6 +3473,9 @@ impl Store {
             }
             Input::ObsIngressOverview(d) => {
                 self.loaded = true;
+                for r in &d.routes {
+                    self.record_known_obs_service(&r.service_name);
+                }
                 self.observe.ingress_routes = d.routes;
                 self.observe.ingress_upstreams = d.upstreams;
                 self.observe.tls_health = d.tls_health;
@@ -3385,6 +3483,9 @@ impl Store {
             }
             Input::ObsIngressRoutes(routes) => {
                 self.loaded = true;
+                for r in &routes {
+                    self.record_known_obs_service(&r.service_name);
+                }
                 self.observe.ingress_routes = routes;
                 true
             }
@@ -4447,8 +4548,43 @@ impl Store {
     }
 
     fn merge_into_live_obs_cached(&mut self, items: impl IntoIterator<Item = CachedObsLog>) {
+        let incoming_vec: Vec<CachedObsLog> = items.into_iter().collect();
+        let server_identities: BTreeSet<(u64, &str, &str, &str)> = incoming_vec
+            .iter()
+            .filter(|i| i.has_server_hash)
+            .map(|i| {
+                (
+                    i.timestamp_ms,
+                    i.service.as_str(),
+                    i.trace_id.as_str(),
+                    i.message.as_str(),
+                )
+            })
+            .collect();
+        if !server_identities.is_empty() {
+            self.live_obs_cached.retain(|existing| {
+                existing.has_server_hash
+                    || existing.line_no != 0
+                    || !server_identities.contains(&(
+                        existing.timestamp_ms,
+                        existing.service.as_str(),
+                        existing.trace_id.as_str(),
+                        existing.message.as_str(),
+                    ))
+            });
+            self.window_obs_logs.retain(|existing| {
+                existing.has_server_hash
+                    || existing.line_no != 0
+                    || !server_identities.contains(&(
+                        existing.timestamp_ms,
+                        existing.service.as_str(),
+                        existing.trace_id.as_str(),
+                        existing.message.as_str(),
+                    ))
+            });
+        }
         let mut seen: BTreeSet<String> = self.live_obs_cached.iter().map(|l| l.k.clone()).collect();
-        for item in items {
+        for item in incoming_vec {
             if seen.insert(item.k.clone()) {
                 self.live_obs_cached.push(item);
             }
@@ -4561,6 +4697,8 @@ impl Store {
             .saturating_add(len_u32);
         self.observe.log_window.cached_total = self.obs_cached_total;
         self.observe.log_window.total_matched = self.obs_server_total_matched;
+        self.observe.log_window.active_service = self.active_obs_service.clone();
+        self.observe.log_window.active_severity = self.active_obs_severity;
         self.observe.log_window.has_older = self.obs_server_has_more
             || self.obs_local_has_older
             || self.obs_cached_total > window_end;
@@ -4610,9 +4748,19 @@ impl Store {
             None
         };
         for item in &incoming {
-            let in_window = self.window_obs_logs.iter().any(|w| w.k == item.k);
+            let matches_existing = |w: &CachedObsLog| {
+                w.k == item.k
+                    || (item.has_server_hash
+                        && !w.has_server_hash
+                        && w.line_no == 0
+                        && w.timestamp_ms == item.timestamp_ms
+                        && w.service == item.service
+                        && w.trace_id == item.trace_id
+                        && w.message == item.message)
+            };
+            let in_window = self.window_obs_logs.iter().any(matches_existing);
             let in_pending_cache = self.pending_cache_obs_logs.iter().any(|p| p.k == item.k);
-            let in_live_cached = self.live_obs_cached.iter().any(|l| l.k == item.k);
+            let in_live_cached = self.live_obs_cached.iter().any(matches_existing);
             let strictly_newer = !in_window
                 && !in_live_cached
                 && prev_newest_k.as_ref().is_none_or(|nk| &item.k > nk);
@@ -4697,6 +4845,8 @@ impl Store {
             .map(CachedObsLog::to_otel_entry)
             .collect();
         self.observe.log_window.search_active = true;
+        self.observe.log_window.active_service = self.active_obs_service.clone();
+        self.observe.log_window.active_severity = self.active_obs_severity;
         self.observe.log_window.has_newer = self.observe.log_window.window_start_index > 0;
         self.observe.log_window.has_older =
             (rel_end < self.search_archive_logs.len()) || self.search_has_more;
@@ -6257,6 +6407,15 @@ fn clear_map_if<K, V>(m: &mut BTreeMap<K, V>) -> bool {
     }
 }
 
+fn clear_set_if<T>(s: &mut BTreeSet<T>) -> bool {
+    if s.is_empty() {
+        false
+    } else {
+        s.clear();
+        true
+    }
+}
+
 fn clear_opt_if<T>(o: &mut Option<T>) -> bool {
     if o.is_some() {
         *o = None;
@@ -6369,6 +6528,14 @@ fn sanitize_view_for_auth(v: &mut ViewModel, auth: &AuthState) -> bool {
             scrubbed |= clear_opt_if(&mut v.observe.tls_health);
             scrubbed |= clear_vec_if(&mut v.observe.ingress_routes);
             scrubbed |= clear_vec_if(&mut v.observe.ingress_upstreams);
+        }
+        if !auth_has_policy(auth, "obs:logs.read")
+            && !auth_has_policy(auth, "obs:traces.read")
+            && !auth_has_policy(auth, "obs:metrics.read")
+            && !auth_has_policy(auth, "obs:smartscape.read")
+            && !auth_has_policy(auth, "obs:ingress.read")
+        {
+            scrubbed |= clear_vec_if(&mut v.observe.known_services);
         }
     }
     if !auth_can_access_area(auth, Area::ModelRunner) {
