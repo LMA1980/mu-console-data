@@ -27,11 +27,11 @@ use mu_console_protocol::{
     DeploymentGate, DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
     HardwareMetricSeries, InviteCreatedOnceDialogModel, LogSeverity, ModelRunnerView,
     ObsLogWindowMeta, ObserveView, OtelLogEntry, PackageEcosystem, ParentRef,
-    PasskeyEnrollmentGateModel, PrState, ProblemCategory, PurePathTrace, RegistryPackage,
-    RegistryView, RepoId, RepoScore, RepoStatus, RepoTopology, RoleActivationDto, RoleBadgeView,
-    RoleLeaseView, RollbackReason, SandboxProfileSummary, Selection, SessionRoleDescriptor,
-    SidingPhase, SloProblem, Slot, SmartscapeEdge, SmartscapeLayer, SmartscapeNode, StageState,
-    Station, SubmoduleRef, TestState, TraceSpan, Train, ViewModel,
+    PasskeyEnrollmentGateModel, PrState, ProblemCategory, PurePathTrace, PushRunSummary,
+    RegistryPackage, RegistryView, RepoId, RepoScore, RepoStatus, RepoTopology, RoleActivationDto,
+    RoleBadgeView, RoleLeaseView, RollbackReason, SandboxProfileSummary, Selection,
+    SessionRoleDescriptor, SidingPhase, SloProblem, Slot, SmartscapeEdge, SmartscapeLayer,
+    SmartscapeNode, StageState, Station, SubmoduleRef, TestState, TraceSpan, Train, ViewModel,
     DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS, DEFAULT_MAX_JOB_LOG_LINES, POLICY_AB_UNREDACTED_READ,
     POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ, POLICY_MR_UNREDACTED_READ,
     POLICY_OBS_UNREDACTED_READ, POLICY_REG_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
@@ -1317,6 +1317,29 @@ impl Store {
             invalidated |= clear_map_if(&mut self.job_logs);
             for j in &mut self.ci_jobs {
                 invalidated |= clear_vec_if(&mut j.raw_log_lines);
+            }
+            if !next_set.contains(POLICY_CI_UNREDACTED_READ) {
+                for topo in self.topologies.values_mut() {
+                    let mut topo_scrubbed = false;
+                    for tr in &mut topo.t.trains {
+                        if let Some(node) = tr.node_id.take() {
+                            let clean = sanitize_public_log(&node);
+                            topo_scrubbed |= clean != node;
+                            tr.node_id = Some(clean);
+                        }
+                        for slot in &mut tr.stage_nodes {
+                            if let Some(node) = slot.take() {
+                                let clean = sanitize_public_log(&node);
+                                topo_scrubbed |= clean != node;
+                                *slot = Some(clean);
+                            }
+                        }
+                    }
+                    if topo_scrubbed {
+                        topo.t.fabric_rev += 1;
+                        invalidated = true;
+                    }
+                }
             }
             self.pending_unredacted_refresh.ci = true;
         }
@@ -4138,25 +4161,41 @@ impl Store {
         changed
     }
 
-    /// Advance time: remove sidings whose fade-out finished and tick timed role leases.
+    /// Advance time: remove deleted non-merged sidings whose fade-out finished,
+    /// archive merged PR sidings (`live = false`), and tick timed role leases.
     pub fn tick(&mut self, now_ms: u64) -> bool {
         let mut changed = false;
         for topo in self.topologies.values_mut() {
             let t = &mut topo.t;
-            let expired: Vec<String> = t
-                .branches
-                .iter()
-                .filter(|b| {
-                    matches!(b.phase, SidingPhase::Fading { since_epoch_ms, .. }
-                        if now_ms >= since_epoch_ms.saturating_add(FADE_MS))
-                })
-                .map(|b| b.ref_name.clone())
-                .collect();
-            if expired.is_empty() {
+            let mut expired_deleted: Vec<String> = Vec::new();
+            let mut archived_merged = false;
+            for b in &mut t.branches {
+                if let SidingPhase::Fading {
+                    reason,
+                    since_epoch_ms,
+                } = b.phase
+                {
+                    if now_ms >= since_epoch_ms.saturating_add(FADE_MS) {
+                        match reason {
+                            FadeReason::Deleted => expired_deleted.push(b.ref_name.clone()),
+                            FadeReason::Merged => {
+                                b.live = false;
+                                b.phase = SidingPhase::Active;
+                                archived_merged = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if expired_deleted.is_empty() && !archived_merged {
                 continue;
             }
-            t.branches.retain(|b| !expired.contains(&b.ref_name));
-            t.trains.retain(|tr| !expired.contains(&tr.ref_name));
+            if !expired_deleted.is_empty() {
+                t.branches
+                    .retain(|b| !expired_deleted.contains(&b.ref_name));
+                t.trains
+                    .retain(|tr| !expired_deleted.contains(&tr.ref_name));
+            }
             t.fabric_rev += 1;
             changed = true;
         }
@@ -5343,6 +5382,10 @@ impl Store {
         true
     }
 
+    fn sanitize_ci_node(&self, node: Option<String>) -> Option<String> {
+        node.map(|n| format_log_for_auth(&n, &self.auth, POLICY_CI_UNREDACTED_READ))
+    }
+
     fn topology(&mut self, d: TopologyDto) -> bool {
         self.loaded = true;
         self.ensure_aux_defaults();
@@ -5360,30 +5403,52 @@ impl Store {
             .branches
             .into_iter()
             .filter(|b| b.ref_name != d.default_branch)
-            .map(|b| Branch {
-                fork_stage: station_index(&stations, &b.fork_stage),
-                ref_name: b.ref_name,
-                base_ref: b.base_ref,
-                pr_state: b.pr_state,
-                last_job: b.last_job,
-                phase: SidingPhase::Active,
+            .map(|b| {
+                let is_live = b.live && !matches!(b.pr_state, PrState::Merged | PrState::Closed);
+                Branch {
+                    fork_stage: station_index(&stations, &b.fork_stage),
+                    ref_name: b.ref_name,
+                    base_ref: b.base_ref,
+                    pr_state: b.pr_state,
+                    pr_number: b.pr_number,
+                    last_job: b.last_job,
+                    phase: SidingPhase::Active,
+                    live: is_live,
+                    push_count: b.push_count.max(1),
+                    updated_at_ms: b.updated_at_ms,
+                }
             })
             .collect();
         branches.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
         branches.dedup_by(|a, b| a.ref_name == b.ref_name);
+        let mut pr_by_ref: BTreeMap<String, u32> = BTreeMap::new();
+        for b in &branches {
+            if let Some(num) = b.pr_number {
+                pr_by_ref.insert(b.ref_name.clone(), num);
+            }
+        }
         let mut trains: Vec<Train> = Vec::with_capacity(d.trains.len());
         for t in d.trains {
             self.record_job_id_str(t.job_id, "", &t.commit_sha);
             let mut states = t.stage_states;
             states.resize(n, StageState::Pending);
-            let clean_node = t.node_id.map(|id| sanitize_public_log(&id));
+            let mut stage_nodes: Vec<Option<String>> = t
+                .stage_nodes
+                .into_iter()
+                .map(|node| self.sanitize_ci_node(node))
+                .collect();
+            stage_nodes.resize(n, None);
+            let clean_node = self.sanitize_ci_node(t.node_id);
             let tr = Train {
                 job_id: t.job_id,
                 stage: station_index(&stations, &t.stage),
                 node_lost: self.node_offline(clean_node.as_deref()),
                 ref_name: t.ref_name,
                 stage_states: states,
+                stage_nodes,
                 node_id: clean_node,
+                commit_sha: t.commit_sha.clone(),
+                queued_at_ms: t.queued_at_ms,
             };
             if tr.job_id > 0 && !self.ci_jobs.iter().any(|j| j.job_id == tr.job_id) {
                 let job_id_str = if self.job_id_strings.contains_key(&tr.job_id) {
@@ -5402,10 +5467,15 @@ impl Store {
                             .get(idx)
                             .copied()
                             .unwrap_or(StageState::Pending);
+                        let stage_node = tr
+                            .stage_nodes
+                            .get(idx)
+                            .and_then(|n| n.clone())
+                            .or_else(|| tr.node_id.clone());
                         CiJobStage {
                             id: st.id.clone(),
                             name: st.label.clone(),
-                            assigned_node: tr.node_id.clone(),
+                            assigned_node: stage_node,
                             threads: if is_scenario { 6 } else { 0 },
                             state,
                             duration_secs: if is_scenario && state == StageState::Passed {
@@ -5460,6 +5530,37 @@ impl Store {
             .get(&repo)
             .map(|r| r.submodules.clone())
             .unwrap_or_default();
+        let push_history: Vec<PushRunSummary> = if d.push_history.is_empty() {
+            trains
+                .iter()
+                .map(|tr| PushRunSummary {
+                    job_id: tr.job_id,
+                    ref_name: tr.ref_name.clone(),
+                    commit_sha: tr.commit_sha.clone(),
+                    status: if tr.failed() {
+                        StageState::Failed
+                    } else if tr.stage_states.contains(&StageState::Running) {
+                        StageState::Running
+                    } else {
+                        StageState::Passed
+                    },
+                    pr_number: pr_by_ref.get(&tr.ref_name).copied(),
+                    queued_at_ms: tr.queued_at_ms,
+                })
+                .collect()
+        } else {
+            d.push_history
+                .into_iter()
+                .map(|p| PushRunSummary {
+                    job_id: p.job_id,
+                    ref_name: p.ref_name,
+                    commit_sha: p.commit_sha,
+                    status: p.status,
+                    pr_number: p.pr_number,
+                    queued_at_ms: p.queued_at_ms,
+                })
+                .collect()
+        };
         let topo = RepoTopology {
             repo: repo.clone(),
             submodule: None,
@@ -5467,6 +5568,7 @@ impl Store {
             stations,
             branches,
             trains,
+            push_history,
             submodules,
             fabric_rev: d.fabric_rev.max(prev_rev),
             submodule_bump_pending: false,
@@ -5512,8 +5614,12 @@ impl Store {
                 base_ref: e.base_ref.clone(),
                 fork_stage,
                 pr_state: PrState::None,
+                pr_number: None,
                 last_job: None,
                 phase: SidingPhase::UnderConstruction,
+                live: true,
+                push_count: 1,
+                updated_at_ms: 0,
             },
             |b| b.ref_name.clone(),
         );
@@ -5542,7 +5648,24 @@ impl Store {
         else {
             return false;
         };
-        let changed = Self::start_fade(t, &e.ref_name, FadeReason::Deleted, now_ms);
+        let is_merged = e.merged
+            || t.branches
+                .iter()
+                .find(|b| b.ref_name == e.ref_name)
+                .is_some_and(|b| b.pr_state == PrState::Merged);
+        let reason = if is_merged {
+            if let Some(b) = t.branches.iter_mut().find(|b| b.ref_name == e.ref_name) {
+                b.pr_state = PrState::Merged;
+                b.live = false;
+            }
+            FadeReason::Merged
+        } else {
+            if let Some(b) = t.branches.iter_mut().find(|b| b.ref_name == e.ref_name) {
+                b.live = false;
+            }
+            FadeReason::Deleted
+        };
+        let changed = Self::start_fade(t, &e.ref_name, reason, now_ms);
         if changed {
             t.fabric_rev = e.fabric_rev.max(t.fabric_rev + 1);
         }
@@ -5557,6 +5680,10 @@ impl Store {
             return false;
         };
         b.pr_state = e.pr_state;
+        if let Some(num) = e.pr_number.and_then(|n| u32::try_from(n).ok()) {
+            b.pr_number = Some(num);
+        }
+        b.live = !matches!(e.pr_state, PrState::Merged | PrState::Closed);
         if e.pr_state == PrState::Merged {
             Self::start_fade(t, &e.ref_name, FadeReason::Merged, now_ms);
         }
@@ -5565,7 +5692,7 @@ impl Store {
 
     fn job_stage(&mut self, e: &JobStageChangedDto) -> bool {
         let repo_id = RepoId::new(&e.owner, &e.repo);
-        let clean_node = e.node_id.as_ref().map(|n| sanitize_public_log(n));
+        let clean_node = self.sanitize_ci_node(e.node_id.clone());
         let node_lost = self.node_offline(clean_node.as_deref());
         let mut changed = false;
         let mut default_train_status = None;
@@ -5578,14 +5705,21 @@ impl Store {
             }
             let n = t.stations.len();
             let stage = station_index(&t.stations, &e.stage);
-            let mut states = t
-                .trains
-                .iter()
-                .find(|tr| tr.job_id == e.job_id)
-                .map_or_else(
-                    || vec![StageState::Pending; n],
-                    |tr| tr.stage_states.clone(),
-                );
+            let prev_train = t.trains.iter().find(|tr| tr.job_id == e.job_id);
+            let mut states = prev_train.map_or_else(
+                || vec![StageState::Pending; n],
+                |tr| tr.stage_states.clone(),
+            );
+            let mut stage_nodes = prev_train.map_or_else(
+                || vec![None; n],
+                |tr| {
+                    let mut v = tr.stage_nodes.clone();
+                    v.resize(n, None);
+                    v
+                },
+            );
+            let commit_sha = prev_train.map_or_else(String::new, |tr| tr.commit_sha.clone());
+            let queued_at_ms = prev_train.map_or(0, |tr| tr.queued_at_ms);
             if e.stage_states.is_empty() {
                 if let Some(slot) = usize::try_from(stage).ok().and_then(|i| states.get_mut(i)) {
                     *slot = e.state;
@@ -5594,6 +5728,14 @@ impl Store {
                 states.clone_from(&e.stage_states);
                 states.resize(n, StageState::Pending);
             }
+            if clean_node.is_some() {
+                if let Some(slot) = usize::try_from(stage)
+                    .ok()
+                    .and_then(|i| stage_nodes.get_mut(i))
+                {
+                    *slot = clean_node.clone();
+                }
+            }
             t.trains
                 .retain(|tr| tr.ref_name != e.ref_name || tr.job_id == e.job_id);
             let train = Train {
@@ -5601,12 +5743,18 @@ impl Store {
                 ref_name: e.ref_name.clone(),
                 stage,
                 stage_states: states,
+                stage_nodes,
                 node_id: clean_node.clone(),
                 node_lost,
+                commit_sha,
+                queued_at_ms,
             };
             if e.ref_name == t.default_branch {
                 default_train_status = Some(train_status(&train));
             } else if let Some(b) = t.branches.iter_mut().find(|b| b.ref_name == e.ref_name) {
+                if b.last_job != Some(e.job_id) {
+                    b.push_count = b.push_count.saturating_add(1);
+                }
                 b.last_job = Some(e.job_id);
                 if b.phase == SidingPhase::UnderConstruction && clean_node.is_some() {
                     b.phase = SidingPhase::Active;
@@ -5619,8 +5767,12 @@ impl Store {
                         base_ref: t.default_branch.clone(),
                         fork_stage: 0,
                         pr_state: PrState::None,
+                        pr_number: None,
                         last_job: Some(e.job_id),
                         phase: SidingPhase::Active,
+                        live: true,
+                        push_count: 1,
+                        updated_at_ms: 0,
                     },
                     |b| b.ref_name.clone(),
                 );
@@ -6687,6 +6839,7 @@ mod tests {
                 owner: "o".into(),
                 repo: "r".into(),
                 ref_name: "feat/x".into(),
+                merged: false,
                 fabric_rev: 0,
             }),
             0

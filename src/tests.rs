@@ -490,15 +490,31 @@ fn deterministic_scenario_player_aliases_stepping_and_speed_control() {
             ..
         }
     ));
-    // After FADE_MS, the merged siding is removed.
+    // After FADE_MS, the merged siding transitions to archived history (live = false)
+    // while remaining retained in branches for "+ Merged History".
     fast.tick(1_000 + FADE_MS + 100);
     let topo = fast.store().view().topology.expect("topology");
-    assert!(topo.branches.iter().all(|b| b.ref_name != "feat/a"));
+    assert!(topo
+        .branches
+        .iter()
+        .filter(|b| b.live)
+        .all(|b| b.ref_name != "feat/a"));
+    let archived = topo
+        .branches
+        .iter()
+        .find(|b| b.ref_name == "feat/a")
+        .expect("merged PR branch retained in archived history");
+    assert!(!archived.live);
+    assert_eq!(archived.pr_state, PrState::Merged);
+    assert_eq!(archived.phase, SidingPhase::Active);
 
     // Retry restarts scenario from the beginning.
     fast.handle(UiCommand::Retry, 5_000);
     let topo = fast.store().view().topology.expect("topology");
-    assert!(topo.branches.iter().any(|b| b.ref_name == "feat/a"));
+    assert!(topo
+        .branches
+        .iter()
+        .any(|b| b.ref_name == "feat/a" && b.live));
 }
 
 #[test]
@@ -5146,4 +5162,110 @@ fn server_side_obs_service_severity_filter_known_services_and_sse_rest_dedup() {
             ..
         } if s == "mu-registry" && b == "c336"
     )));
+}
+
+#[test]
+fn trainway_hydrates_per_stage_nodes_preserves_sse_nodes_and_scrubs_on_policy_drop() {
+    use mu_console_protocol::dto::{JobStageChangedDto, TopologyDto};
+    use mu_console_protocol::StageState;
+
+    let mut store = crate::store::Store::new(DataSource::Live);
+    // Grant ci:unredacted.read so internal hostnames in topology stage_nodes are preserved initially.
+    let mut sess: mu_console_protocol::dto::AuthSessionDto =
+        serde_json::from_str(OPERATOR_SESSION_JSON).expect("session");
+    sess.active_policies.push("ci:unredacted.read".into());
+    store.apply(crate::store::Input::AuthSession(sess.clone()), 10);
+
+    let topo_json = r#"{
+      "owner": "fixture",
+      "repo": "superproject",
+      "default_branch": "main",
+      "fabric_rev": 10,
+      "stations": [
+        { "id": "fmt-check", "name": "FMT" },
+        { "id": "miri-task", "name": "MIRI" }
+      ],
+      "branches": [
+        {
+          "ref": "feat/3d",
+          "base_ref": "main",
+          "fork_stage": "fmt-check",
+          "pr_state": "open",
+          "pr_number": 55,
+          "live": true,
+          "push_count": 3,
+          "updated_at_ms": 1000
+        }
+      ],
+      "trains": [
+        {
+          "job_id": 500,
+          "ref": "feat/3d",
+          "commit_sha": "abc500",
+          "stage": "miri-task",
+          "node_id": "worker-riscv64.internal",
+          "stage_states": [
+            { "station": "fmt-check", "state": "passed", "node_id": "node-a.internal" },
+            { "station": "miri-task", "state": "running", "node_id": "worker-riscv64.internal" }
+          ]
+        }
+      ],
+      "push_history": []
+    }"#;
+    let dto: TopologyDto = serde_json::from_str(topo_json).expect("decode topology");
+    store.apply(crate::store::Input::Topology(dto), 15);
+    store.apply(
+        crate::store::Input::Select(Selection {
+            repo: RepoId::new("fixture", "superproject"),
+            submodule: None,
+        }),
+        16,
+    );
+
+    let topo = store.view().topology.expect("topology");
+    assert_eq!(topo.branches[0].pr_number, Some(55));
+    assert_eq!(
+        topo.trains[0].stage_nodes,
+        vec![
+            Some("node-a.internal".to_string()),
+            Some("worker-riscv64.internal".to_string()),
+        ]
+    );
+    assert_eq!(topo.push_history.len(), 1);
+
+    // JobStageChanged on stage 1 preserves stage 0 node_id while updating stage 1 node_id.
+    store.apply(
+        crate::store::Input::JobStageChanged(JobStageChangedDto {
+            owner: "fixture".into(),
+            repo: "superproject".into(),
+            job_id: 500,
+            ref_name: "feat/3d".into(),
+            stage: "miri-task".into(),
+            state: StageState::Passed,
+            stage_states: Vec::new(),
+            node_id: Some("worker-riscv64.internal".into()),
+            fabric_rev: 11,
+        }),
+        20,
+    );
+    let topo_after_sse = store.view().topology.expect("topology after sse");
+    assert_eq!(
+        topo_after_sse.trains[0].stage_nodes,
+        vec![
+            Some("node-a.internal".to_string()),
+            Some("worker-riscv64.internal".to_string()),
+        ]
+    );
+
+    // Dropping ci:unredacted.read immediately scrubs cached Trainway node IDs.
+    sess.active_policies.retain(|p| p != "ci:unredacted.read");
+    store.apply(crate::store::Input::AuthSession(sess), 30);
+    let scrubbed = store.view().topology.expect("scrubbed topology");
+    assert_eq!(
+        scrubbed.trains[0].stage_nodes,
+        vec![
+            Some("node-a".to_string()),
+            Some("worker-riscv64".to_string())
+        ]
+    );
 }
