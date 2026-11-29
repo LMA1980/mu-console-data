@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub const OBS_LOG_WINDOW_CAPACITY: usize = 500;
 
 /// Default page size for initial fetch, infinite scroll paging, and log search.
-pub const OBS_LOG_PAGE_SIZE: usize = 200;
+pub const OBS_LOG_PAGE_SIZE: usize = 500;
 
 /// Maximum number of matched search log entries retained in memory for bidirectional paging.
 pub const OBS_SEARCH_ARCHIVE_CAPACITY: usize = 5_000;

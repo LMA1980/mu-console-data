@@ -47,6 +47,10 @@ pub enum FetchKind {
     ObsSmartscape,
     ObsProblems,
     ObsTraces,
+    ObsTracesFiltered {
+        service: String,
+        limit: usize,
+    },
     ObsTraceDetail(String),
     ObsLogs,
     ObsLogsOlder {
@@ -68,7 +72,9 @@ pub enum FetchKind {
     ObsIngressUpstreams,
     ObsLogsQuery(String),
     ObsLogsQueryPage {
-        query: String,
+        query: Option<String>,
+        service: Option<String>,
+        severity: Option<LogSeverity>,
         before: Option<String>,
         limit: usize,
         gen: u64,
@@ -928,7 +934,7 @@ pub fn parse_fetch(kind: &FetchKind, body: &str) -> Result<Input, String> {
             };
             Input::ObsProblems(list)
         }
-        FetchKind::ObsTraces => {
+        FetchKind::ObsTraces | FetchKind::ObsTracesFiltered { .. } => {
             let list = match json::<TracesEnvelope>(body)? {
                 TracesEnvelope::List(v) => v,
                 TracesEnvelope::Envelope { traces } => traces,
@@ -2261,9 +2267,11 @@ pub(crate) mod tests {
             append,
         } = parse_fetch(
             &FetchKind::ObsLogsQueryPage {
-                query: "slow".into(),
+                query: Some("slow".into()),
+                service: None,
+                severity: None,
                 before: Some("1793858400000000000:1:2".into()),
-                limit: 200,
+                limit: 500,
                 gen: 3,
             },
             hub_page_json,
