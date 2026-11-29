@@ -21,10 +21,10 @@ use mu_console_protocol::dto::{
     TopologyDto, TraceDto, UserPreferencesDto, UserProfileDto, Visibility,
 };
 use mu_console_protocol::{
-    format_job_id, sanitize_ansi_log_lines, sanitize_public_log, Area, AreaBadges, AuthState,
-    AuthStatus, Branch, CanaryBundle, CanaryBundleState, CasHealth, CdLease, CdScore, CiJobStage,
-    CiJobSummary, ConsoleSkin, CrtFont, DataSource, DataStoreHealth, DeploymentGate,
-    DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
+    format_ansi_log_lines, format_job_id, format_log_for_auth, sanitize_public_log, Area,
+    AreaBadges, AuthState, AuthStatus, Branch, CanaryBundle, CanaryBundleState, CasHealth, CdLease,
+    CdScore, CiJobStage, CiJobSummary, ConsoleSkin, CrtFont, DataSource, DataStoreHealth,
+    DeploymentGate, DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
     HardwareMetricSeries, InviteCreatedOnceDialogModel, LogSeverity, ModelRunnerView,
     ObsLogWindowMeta, ObserveView, OtelLogEntry, PackageEcosystem, ParentRef,
     PasskeyEnrollmentGateModel, PrState, ProblemCategory, PurePathTrace, RegistryPackage,
@@ -32,7 +32,9 @@ use mu_console_protocol::{
     RoleLeaseView, RollbackReason, SandboxProfileSummary, Selection, SessionRoleDescriptor,
     SidingPhase, SloProblem, Slot, SmartscapeEdge, SmartscapeLayer, SmartscapeNode, StageState,
     Station, SubmoduleRef, TestState, TraceSpan, Train, ViewModel,
-    DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS,
+    DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS, DEFAULT_MAX_JOB_LOG_LINES, POLICY_AB_UNREDACTED_READ,
+    POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ, POLICY_MR_UNREDACTED_READ,
+    POLICY_OBS_UNREDACTED_READ, POLICY_REG_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
 };
 
 use crate::api::ObsLogsPageDto;
@@ -50,6 +52,7 @@ pub enum Input {
     CiQueue(CiQueueDto),
     Summary(RepoSummaryDto),
     Topology(TopologyDto),
+    AllDeployments(Vec<DeploymentDto>),
     Deployments {
         repo: RepoId,
         list: Vec<DeploymentDto>,
@@ -100,6 +103,7 @@ pub enum Input {
     ReposChanged,
     Select(Selection),
     ClearSelection,
+    SelectApplication(Option<String>),
     /// Operator authentication session state (`/api/auth/session` or `/api/auth/redeem` / role actions).
     AuthSession(AuthSessionDto),
     /// Signed-in user's `@user` profile & Passkeys (`GET/PUT /api/auth/profile`).
@@ -165,6 +169,11 @@ pub enum Input {
         job_id: u64,
         lines: Vec<String>,
     },
+    /// Raw build log body (`GET /api/jobs/{job_id}/log`), normalized against active auth policies.
+    JobLogRaw {
+        job_id: u64,
+        raw: String,
+    },
     /// Offline snapshot restored from CacheStorage (`saved_epoch_ms`, view).
     Restore {
         saved_epoch_ms: u64,
@@ -178,6 +187,25 @@ struct Topo {
     head_sha: String,
 }
 
+/// Subsystems whose cached log/diagnostic buffers must be cleared and re-synced
+/// after a `*:unredacted.read` policy activation or expiry transition.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnredactedRefreshMask {
+    pub obs: bool,
+    pub ci: bool,
+    pub cd: bool,
+    pub ab: bool,
+    pub reg: bool,
+}
+
+impl UnredactedRefreshMask {
+    /// Return `true` when at least one subsystem requires cache re-sync.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.obs || self.ci || self.cd || self.ab || self.reg
+    }
+}
+
 /// Normalized worker state.
 #[derive(Debug, Default)]
 pub struct Store {
@@ -187,6 +215,10 @@ pub struct Store {
     gates: BTreeMap<String, DeploymentGate>,
     history: BTreeMap<RepoId, Vec<DeploymentSummary>>,
     latest: BTreeMap<RepoId, String>,
+    ab_deployments: BTreeMap<String, DeploymentGate>,
+    app_history: BTreeMap<String, Vec<DeploymentSummary>>,
+    app_latest: BTreeMap<String, String>,
+    selected_application: Option<String>,
     nodes: BTreeMap<String, FabricNode>,
     leases: Vec<CdLease>,
     sandboxes: Vec<SandboxProfileSummary>,
@@ -232,6 +264,7 @@ pub struct Store {
     timed_added_policies: BTreeMap<String, BTreeSet<String>>,
     force_snapshot_pending: bool,
     session_refresh_pending: bool,
+    pending_unredacted_refresh: UnredactedRefreshMask,
     active_log_query: bool,
     /// Offline snapshot shown until live data arrives.
     offline: Option<(u64, ViewModel)>,
@@ -278,6 +311,7 @@ fn is_elevated_step_up_policy(policy: &str) -> bool {
     policy.ends_with(".write")
         || policy.ends_with(".restart")
         || policy.ends_with(".resume")
+        || policy.ends_with(":unredacted.read")
         || policy == "ab:rollback"
         || policy.starts_with("platform:users.")
         || policy.starts_with("platform:invites.")
@@ -337,8 +371,61 @@ pub(crate) fn service_matches_repo(service: &str, repo_name: &str) -> bool {
     )
 }
 
-fn clean_otel_message(raw: &str) -> String {
-    sanitize_ansi_log_lines(raw, 8).join(" ").trim().to_owned()
+fn app_key(service: &str, repo: &RepoId, deployment_id: &str) -> String {
+    let svc = service.trim();
+    if !svc.is_empty() {
+        svc.to_owned()
+    } else if !repo.repo.is_empty() {
+        repo.repo.clone()
+    } else {
+        deployment_id.to_owned()
+    }
+}
+
+fn service_unredacted_policy(service: &str, trace_id: &str) -> &'static str {
+    let (_, compact) = normalize_service_token(service);
+    if matches!(compact.as_str(), "muregist" | "muregistry") || trace_id.starts_with("tr-reg-") {
+        POLICY_REG_UNREDACTED_READ
+    } else if matches!(
+        compact.as_str(),
+        "actionrunnercontroller"
+            | "mucicontroller"
+            | "actionrunnerrs"
+            | "actionrunnerworker"
+            | "muciworker"
+            | "actionrunner"
+    ) || trace_id.starts_with("tr-ci-")
+    {
+        POLICY_CI_UNREDACTED_READ
+    } else if matches!(compact.as_str(), "mucondecontroller" | "mucdcontroller")
+        || trace_id.starts_with("tr-cd-")
+    {
+        POLICY_CD_UNREDACTED_READ
+    } else if matches!(compact.as_str(), "mucondeagent" | "mucdagent") {
+        POLICY_AB_UNREDACTED_READ
+    } else if compact.starts_with("jero") || compact == "modelrunner" {
+        POLICY_MR_UNREDACTED_READ
+    } else {
+        POLICY_OBS_UNREDACTED_READ
+    }
+}
+
+fn effective_unredacted_policies(auth: &AuthState) -> BTreeSet<String> {
+    if !auth.is_operator() || auth.anonymous_lockdown {
+        return BTreeSet::new();
+    }
+    auth.active_policies
+        .iter()
+        .filter(|p| p.ends_with(":unredacted.read"))
+        .cloned()
+        .collect()
+}
+
+fn clean_otel_message(raw: &str, unredacted: bool) -> String {
+    format_ansi_log_lines(raw, 8, unredacted)
+        .join(" ")
+        .trim()
+        .to_owned()
 }
 
 fn merge_unique_logs<K: Ord>(
@@ -1173,6 +1260,82 @@ impl Store {
         std::mem::take(&mut self.session_refresh_pending)
     }
 
+    /// Return and clear pending background log/diagnostic cache refreshes triggered
+    /// by `*:unredacted.read` policy activation or expiry.
+    pub fn take_unredacted_refresh(&mut self) -> UnredactedRefreshMask {
+        std::mem::take(&mut self.pending_unredacted_refresh)
+    }
+
+    fn is_otel_log_unredacted(&self, service: &str, trace_id: &str) -> bool {
+        self.auth.has_unredacted_read(POLICY_OBS_UNREDACTED_READ)
+            || self
+                .auth
+                .has_unredacted_read(service_unredacted_policy(service, trace_id))
+    }
+
+    fn handle_unredacted_policy_delta(&mut self, prev_auth: &AuthState) -> bool {
+        let prev_set = effective_unredacted_policies(prev_auth);
+        let next_set = effective_unredacted_policies(&self.auth);
+        if prev_set == next_set {
+            return false;
+        }
+        let sys_changed = prev_set.contains(POLICY_SYSTEM_UNREDACTED_READ)
+            != next_set.contains(POLICY_SYSTEM_UNREDACTED_READ);
+        let obs_changed = sys_changed
+            || prev_set.contains(POLICY_OBS_UNREDACTED_READ)
+                != next_set.contains(POLICY_OBS_UNREDACTED_READ);
+        let ci_changed = sys_changed
+            || prev_set.contains(POLICY_CI_UNREDACTED_READ)
+                != next_set.contains(POLICY_CI_UNREDACTED_READ);
+        let cd_changed = sys_changed
+            || prev_set.contains(POLICY_CD_UNREDACTED_READ)
+                != next_set.contains(POLICY_CD_UNREDACTED_READ);
+        let ab_changed = sys_changed
+            || prev_set.contains(POLICY_AB_UNREDACTED_READ)
+                != next_set.contains(POLICY_AB_UNREDACTED_READ);
+        let reg_changed = sys_changed
+            || prev_set.contains(POLICY_REG_UNREDACTED_READ)
+                != next_set.contains(POLICY_REG_UNREDACTED_READ);
+
+        let mut invalidated = false;
+        if obs_changed || ci_changed || cd_changed || ab_changed || reg_changed {
+            invalidated |= clear_vec_if(&mut self.observe.logs);
+            invalidated |= clear_vec_if(&mut self.live_obs_logs);
+            invalidated |= clear_vec_if(&mut self.observe.traces);
+            invalidated |= clear_vec_if(&mut self.observe.problems);
+            invalidated |= clear_vec_if(&mut self.live_obs_problems);
+            invalidated |= clear_vec_if(&mut self.observe.metrics);
+            invalidated |= clear_vec_if(&mut self.live_obs_metrics);
+            invalidated |= self.scrub_obs_log_window_state();
+            self.pending_unredacted_refresh.obs = true;
+        }
+        if ci_changed {
+            invalidated |= clear_map_if(&mut self.job_logs);
+            for j in &mut self.ci_jobs {
+                invalidated |= clear_vec_if(&mut j.raw_log_lines);
+            }
+            self.pending_unredacted_refresh.ci = true;
+        }
+        if reg_changed {
+            invalidated |= clear_vec_if(&mut self.registry.canaries);
+            invalidated |= clear_vec_if(&mut self.registry.packages);
+            self.pending_unredacted_refresh.reg = true;
+        }
+        if ab_changed {
+            invalidated |= clear_map_if(&mut self.gates);
+            invalidated |= clear_map_if(&mut self.ab_deployments);
+            invalidated |= clear_vec_if(&mut self.leases);
+            self.pending_unredacted_refresh.ab = true;
+        }
+        if cd_changed {
+            invalidated |= clear_vec_if(&mut self.cd_runs);
+            self.pending_unredacted_refresh.cd = true;
+        }
+        invalidated |= clear_opt_if(&mut self.offline);
+        self.force_snapshot_pending = true;
+        invalidated
+    }
+
     /// Return `true` if any policy in `policies` is active in the current session.
     #[must_use]
     pub fn has_any_policy(&self, policies: &[&str]) -> bool {
@@ -1487,14 +1650,16 @@ impl Store {
         let changed = self.auth != next;
         self.auth = next;
         let scrubbed = self.scrub_for_current_auth();
+        let unredacted_invalidated = self.handle_unredacted_policy_delta(&prev);
         self.sync_open_session_roles_dialog();
-        if lost_privileges || scrubbed {
+        if lost_privileges || scrubbed || unredacted_invalidated {
             self.force_snapshot_pending = true;
         }
-        changed || scrubbed
+        changed || scrubbed || unredacted_invalidated
     }
 
     fn deactivate_expired_roles(&mut self, expired_roles: &[String]) -> bool {
+        let prev_auth = self.auth.clone();
         let prev_policies: BTreeSet<String> = self.auth.active_policies.iter().cloned().collect();
         let expired_set: BTreeSet<&str> = expired_roles.iter().map(String::as_str).collect();
         self.auth
@@ -1560,6 +1725,7 @@ impl Store {
             self.timed_added_policies.remove(role);
         }
         self.scrub_for_current_auth();
+        self.handle_unredacted_policy_delta(&prev_auth);
         self.force_snapshot_pending = true;
         self.session_refresh_pending = true;
         true
@@ -1607,6 +1773,10 @@ impl Store {
                 || !self.topologies.is_empty()
                 || !self.gates.is_empty()
                 || !self.history.is_empty()
+                || !self.ab_deployments.is_empty()
+                || !self.app_history.is_empty()
+                || !self.app_latest.is_empty()
+                || self.selected_application.is_some()
                 || !self.nodes.is_empty()
                 || !self.leases.is_empty()
                 || !self.sandboxes.is_empty()
@@ -1623,6 +1793,10 @@ impl Store {
             self.gates.clear();
             self.history.clear();
             self.latest.clear();
+            self.ab_deployments.clear();
+            self.app_history.clear();
+            self.app_latest.clear();
+            self.selected_application = None;
             self.nodes.clear();
             self.leases.clear();
             self.sandboxes.clear();
@@ -1728,12 +1902,19 @@ impl Store {
             scrubbed |= clear_map_if(&mut self.gates);
             scrubbed |= clear_map_if(&mut self.history);
             scrubbed |= clear_map_if(&mut self.latest);
+            scrubbed |= clear_map_if(&mut self.ab_deployments);
+            scrubbed |= clear_map_if(&mut self.app_history);
+            scrubbed |= clear_map_if(&mut self.app_latest);
+            scrubbed |= clear_opt_if(&mut self.selected_application);
             scrubbed |= clear_vec_if(&mut self.leases);
             for r in self.repos.values_mut() {
                 scrubbed |= clear_opt_if(&mut r.cd);
             }
         } else if !can_ab_gate_logs {
             for g in self.gates.values_mut() {
+                scrubbed |= clear_vec_if(&mut g.tests);
+            }
+            for g in self.ab_deployments.values_mut() {
                 scrubbed |= clear_vec_if(&mut g.tests);
             }
         }
@@ -2197,6 +2378,30 @@ impl Store {
         self.latest.get(repo).map(String::as_str)
     }
 
+    /// Active application key in `A|B Deploy` (`selected_application` when valid,
+    /// falling back deterministically to the first application in the catalog).
+    #[must_use]
+    pub fn active_application(&self) -> Option<&str> {
+        self.selected_application
+            .as_deref()
+            .filter(|app| {
+                self.app_latest.contains_key(*app) || self.ab_deployments.contains_key(*app)
+            })
+            .or_else(|| self.app_latest.keys().next().map(String::as_str))
+            .or_else(|| self.ab_deployments.keys().next().map(String::as_str))
+    }
+
+    /// Latest deployment id for the active `A|B Deploy` application, if known.
+    #[must_use]
+    pub fn active_application_latest_deployment(&self) -> Option<&str> {
+        let app = self.active_application()?;
+        self.app_latest.get(app).map(String::as_str).or_else(|| {
+            self.ab_deployments
+                .get(app)
+                .map(|g| g.deployment_id.as_str())
+        })
+    }
+
     /// Whether the gate of a deployment is loaded.
     #[must_use]
     pub fn has_gate(&self, id: &str) -> bool {
@@ -2284,7 +2489,8 @@ impl Store {
     ) -> Option<bool> {
         let orig_service = entry.service.clone();
         let orig_message = entry.message.clone();
-        let clean_msg = clean_otel_message(&entry.message);
+        let unredacted = self.is_otel_log_unredacted(&entry.service, &entry.trace_id);
+        let clean_msg = clean_otel_message(&entry.message, unredacted);
         if self.source == DataSource::Live
             && (clean_msg.is_empty() || clean_msg.eq_ignore_ascii_case("running 0 tests"))
         {
@@ -2592,6 +2798,7 @@ impl Store {
             Input::CiQueue(dto) => self.apply_ci_queue(dto),
             Input::Summary(s) => self.summary(&s),
             Input::Topology(t) => self.topology(t),
+            Input::AllDeployments(list) => self.all_deployments(&list),
             Input::Deployments { repo, list } => self.deployments(&repo, &list),
             Input::Gate(g) => self.gate(g),
             Input::Leases(list) => {
@@ -2601,7 +2808,11 @@ impl Store {
                     self.leases = list
                         .into_iter()
                         .map(|mut l| {
-                            l.target_node = sanitize_public_log(&l.target_node);
+                            l.target_node = format_log_for_auth(
+                                &l.target_node,
+                                &self.auth,
+                                POLICY_AB_UNREDACTED_READ,
+                            );
                             l
                         })
                         .collect();
@@ -2651,7 +2862,9 @@ impl Store {
                                 deps_count: d.deps_count,
                                 yanked: d.yanked,
                                 tainted: d.tainted,
-                                taint_reason: d.taint_reason.map(|r| sanitize_public_log(&r)),
+                                taint_reason: d.taint_reason.map(|r| {
+                                    format_log_for_auth(&r, &self.auth, POLICY_REG_UNREDACTED_READ)
+                                }),
                                 versions,
                             }
                         })
@@ -2694,7 +2907,9 @@ impl Store {
                                 service: d.service,
                                 artifact_digest: d.artifact_digest,
                                 state: d.state,
-                                taint_reason: d.taint_reason.map(|r| sanitize_public_log(&r)),
+                                taint_reason: d.taint_reason.map(|r| {
+                                    format_log_for_auth(&r, &self.auth, POLICY_REG_UNREDACTED_READ)
+                                }),
                                 deployment_id: d.deployment_id,
                                 trace_id: d.trace_id,
                             }
@@ -2804,31 +3019,53 @@ impl Store {
                         let active = p.effective_active();
                         SloProblem {
                             problem_id: p.problem_id,
-                            title: sanitize_public_log(&p.title),
+                            title: format_log_for_auth(
+                                &p.title,
+                                &self.auth,
+                                POLICY_OBS_UNREDACTED_READ,
+                            ),
                             category: p.category,
                             severity: p.severity,
                             burn_rate_bp: p.burn_rate_bp,
-                            impacted_entity: sanitize_public_log(&p.impacted_entity),
+                            impacted_entity: format_log_for_auth(
+                                &p.impacted_entity,
+                                &self.auth,
+                                POLICY_OBS_UNREDACTED_READ,
+                            ),
                             root_cause_trace_id: p.root_cause_trace_id,
                             active,
                             causal_chain: p
                                 .causal_chain
                                 .into_iter()
-                                .map(|s| sanitize_public_log(&s))
+                                .map(|s| {
+                                    format_log_for_auth(&s, &self.auth, POLICY_OBS_UNREDACTED_READ)
+                                })
                                 .collect(),
                             confidence_score: (p.confidence_score * 100.0).round() as u32,
-                            root_cause_service: sanitize_public_log(&p.root_cause_service),
+                            root_cause_service: format_log_for_auth(
+                                &p.root_cause_service,
+                                &self.auth,
+                                POLICY_OBS_UNREDACTED_READ,
+                            ),
                             root_cause_span_id: p.root_cause_span_id,
-                            root_cause_error_message: p
-                                .root_cause_error_message
-                                .map(|e| sanitize_public_log(&e)),
-                            summary: sanitize_public_log(&p.summary),
+                            root_cause_error_message: p.root_cause_error_message.map(|e| {
+                                format_log_for_auth(&e, &self.auth, POLICY_OBS_UNREDACTED_READ)
+                            }),
+                            summary: format_log_for_auth(
+                                &p.summary,
+                                &self.auth,
+                                POLICY_OBS_UNREDACTED_READ,
+                            ),
                             affected_services: p
                                 .affected_services
                                 .into_iter()
-                                .map(|s| sanitize_public_log(&s))
+                                .map(|s| {
+                                    format_log_for_auth(&s, &self.auth, POLICY_OBS_UNREDACTED_READ)
+                                })
                                 .collect(),
-                            ai_diagnosis: p.ai_diagnosis.map(|d| sanitize_public_log(&d)),
+                            ai_diagnosis: p.ai_diagnosis.map(|d| {
+                                format_log_for_auth(&d, &self.auth, POLICY_OBS_UNREDACTED_READ)
+                            }),
                         }
                     })
                     .collect();
@@ -2845,7 +3082,10 @@ impl Store {
                 self.loaded = true;
                 self.ensure_aux_defaults();
                 if !list.is_empty() {
-                    self.observe.traces = list.into_iter().map(trace_from_dto).collect();
+                    self.observe.traces = list
+                        .into_iter()
+                        .map(|d| trace_from_dto(d, &self.auth))
+                        .collect();
                 }
                 true
             }
@@ -2853,7 +3093,7 @@ impl Store {
                 self.loaded = true;
                 self.ensure_aux_defaults();
                 let correlated = std::mem::take(&mut d.correlated_logs);
-                let trace = trace_from_dto(d);
+                let trace = trace_from_dto(d, &self.auth);
                 if let Some(slot) = self
                     .observe
                     .traces
@@ -2882,7 +3122,8 @@ impl Store {
                     }
                 } else {
                     for l in correlated {
-                        let clean_msg = clean_otel_message(&l.message);
+                        let unredacted = self.is_otel_log_unredacted(&l.service, &l.trace_id);
+                        let clean_msg = clean_otel_message(&l.message, unredacted);
                         if clean_msg.is_empty() {
                             continue;
                         }
@@ -3088,7 +3329,11 @@ impl Store {
                     .into_iter()
                     .map(|m| HardwareMetricSeries {
                         service: m.service,
-                        hardware_class: sanitize_public_log(&m.hardware_class),
+                        hardware_class: format_log_for_auth(
+                            &m.hardware_class,
+                            &self.auth,
+                            POLICY_OBS_UNREDACTED_READ,
+                        ),
                         rps: m.rps,
                         error_rate_bp: m.error_rate_bp,
                         p50_ms: m.p50_ms,
@@ -3152,31 +3397,45 @@ impl Store {
                 let active = p.effective_active();
                 let problem = SloProblem {
                     problem_id: p.problem_id.clone(),
-                    title: sanitize_public_log(&p.title),
+                    title: format_log_for_auth(&p.title, &self.auth, POLICY_OBS_UNREDACTED_READ),
                     category: p.category,
                     severity: p.severity,
                     burn_rate_bp: p.burn_rate_bp,
-                    impacted_entity: sanitize_public_log(&p.impacted_entity),
+                    impacted_entity: format_log_for_auth(
+                        &p.impacted_entity,
+                        &self.auth,
+                        POLICY_OBS_UNREDACTED_READ,
+                    ),
                     root_cause_trace_id: p.root_cause_trace_id,
                     active,
                     causal_chain: p
                         .causal_chain
                         .into_iter()
-                        .map(|s| sanitize_public_log(&s))
+                        .map(|s| format_log_for_auth(&s, &self.auth, POLICY_OBS_UNREDACTED_READ))
                         .collect(),
                     confidence_score: (p.confidence_score * 100.0).round() as u32,
-                    root_cause_service: sanitize_public_log(&p.root_cause_service),
+                    root_cause_service: format_log_for_auth(
+                        &p.root_cause_service,
+                        &self.auth,
+                        POLICY_OBS_UNREDACTED_READ,
+                    ),
                     root_cause_span_id: p.root_cause_span_id,
                     root_cause_error_message: p
                         .root_cause_error_message
-                        .map(|e| sanitize_public_log(&e)),
-                    summary: sanitize_public_log(&p.summary),
+                        .map(|e| format_log_for_auth(&e, &self.auth, POLICY_OBS_UNREDACTED_READ)),
+                    summary: format_log_for_auth(
+                        &p.summary,
+                        &self.auth,
+                        POLICY_OBS_UNREDACTED_READ,
+                    ),
                     affected_services: p
                         .affected_services
                         .into_iter()
-                        .map(|s| sanitize_public_log(&s))
+                        .map(|s| format_log_for_auth(&s, &self.auth, POLICY_OBS_UNREDACTED_READ))
                         .collect(),
-                    ai_diagnosis: p.ai_diagnosis.map(|d| sanitize_public_log(&d)),
+                    ai_diagnosis: p
+                        .ai_diagnosis
+                        .map(|d| format_log_for_auth(&d, &self.auth, POLICY_OBS_UNREDACTED_READ)),
                 };
                 if self.source == DataSource::Live {
                     if let Some(pos) = self
@@ -3237,7 +3496,11 @@ impl Store {
                     .find(|c| c.deployment_id == e.deployment_id)
                 {
                     c.state = CanaryBundleState::Tainted;
-                    c.taint_reason = Some(sanitize_public_log(&e.reason));
+                    c.taint_reason = Some(format_log_for_auth(
+                        &e.reason,
+                        &self.auth,
+                        POLICY_REG_UNREDACTED_READ,
+                    ));
                 }
                 self.refresh_live_problems();
                 gate_changed
@@ -3255,6 +3518,7 @@ impl Store {
                 changed
             }
             Input::ClearSelection => self.selection.take().is_some(),
+            Input::SelectApplication(app) => self.select_application(app),
             Input::AuthSession(dto) => self.apply_auth_session(dto, now_ms),
             Input::ObsSubsystemStatus(entries) => {
                 self.subsystem_health = SubsystemHealthSummary::from_entries(&entries);
@@ -3287,6 +3551,23 @@ impl Store {
                     g.rollback_reason = Some(RollbackReason::Manual);
                     g.tainted = res.tainted_digest.is_some();
                     any = true;
+                }
+                for g in self.ab_deployments.values_mut() {
+                    if g.deployment_id == res.deployment_id {
+                        g.outcome = GateOutcome::RolledBack;
+                        g.rollback_reason = Some(RollbackReason::Manual);
+                        g.tainted = res.tainted_digest.is_some();
+                        any = true;
+                    }
+                }
+                for hist in self.app_history.values_mut() {
+                    if let Some(entry) = hist
+                        .iter_mut()
+                        .find(|h| h.deployment_id == res.deployment_id)
+                    {
+                        entry.outcome = GateOutcome::RolledBack;
+                        any = true;
+                    }
                 }
                 self.refresh_cd(&res.deployment_id);
                 if any {
@@ -3716,9 +3997,23 @@ impl Store {
             }
             Input::JobLog { job_id, lines } => {
                 self.loaded = true;
-                self.job_logs.insert(job_id, lines.clone());
+                let normalized: Vec<String> = lines
+                    .into_iter()
+                    .map(|l| format_log_for_auth(&l, &self.auth, POLICY_CI_UNREDACTED_READ))
+                    .collect();
+                self.job_logs.insert(job_id, normalized.clone());
                 if let Some(j) = self.ci_jobs.iter_mut().find(|j| j.job_id == job_id) {
-                    j.raw_log_lines = lines;
+                    j.raw_log_lines = normalized;
+                }
+                true
+            }
+            Input::JobLogRaw { job_id, raw } => {
+                self.loaded = true;
+                let unredacted = self.auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ);
+                let normalized = format_ansi_log_lines(&raw, DEFAULT_MAX_JOB_LOG_LINES, unredacted);
+                self.job_logs.insert(job_id, normalized.clone());
+                if let Some(j) = self.ci_jobs.iter_mut().find(|j| j.job_id == job_id) {
+                    j.raw_log_lines = normalized;
                 }
                 true
             }
@@ -3864,7 +4159,10 @@ impl Store {
                     } else {
                         st.name.clone()
                     },
-                    assigned_node: st.assigned_node.as_deref().map(sanitize_public_log),
+                    assigned_node: st
+                        .assigned_node
+                        .as_deref()
+                        .map(|n| format_log_for_auth(n, &self.auth, POLICY_CI_UNREDACTED_READ)),
                     threads: st.threads,
                     state,
                     duration_secs: st.status.details.duration_secs,
@@ -3905,7 +4203,11 @@ impl Store {
                     pct_to_bp(m.coverage_pct),
                     m.tests_passed,
                     m.tests_total,
-                    sanitize_public_log(&m.benchmark_summary),
+                    format_log_for_auth(
+                        &m.benchmark_summary,
+                        &self.auth,
+                        POLICY_CI_UNREDACTED_READ,
+                    ),
                 )
             });
         let raw_log_lines = self.job_logs.get(&job_id).cloned().unwrap_or_default();
@@ -5248,6 +5550,146 @@ impl Store {
         changed
     }
 
+    fn select_application(&mut self, app: Option<String>) -> bool {
+        let next = app.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let changed = self.selected_application != next;
+        self.selected_application = next;
+        changed
+    }
+
+    fn summary_from_dto(&self, d: &DeploymentDto) -> DeploymentSummary {
+        self.gates.get(&d.deployment_id).map_or_else(
+            || DeploymentSummary {
+                deployment_id: d.deployment_id.clone(),
+                artifact_digest: d.artifact_digest.clone(),
+                it_passed: d.it_passed,
+                it_total: d.it_total,
+                outcome: d.outcome,
+            },
+            DeploymentGate::summary,
+        )
+    }
+
+    fn deployment_gate_from_dto(&self, d: &DeploymentDto) -> DeploymentGate {
+        if let Some(existing) = self.gates.get(&d.deployment_id) {
+            return existing.clone();
+        }
+        let repo = RepoId::new(&d.owner, &d.repo);
+        let restore_slot = if d.active_slot == d.staged_slot {
+            d.staged_slot.other()
+        } else {
+            d.active_slot
+        };
+        DeploymentGate {
+            deployment_id: d.deployment_id.clone(),
+            repo: repo.clone(),
+            service: app_key(&d.service, &repo, &d.deployment_id),
+            artifact_digest: d.artifact_digest.clone(),
+            target_node: format_log_for_auth(&d.target_node, &self.auth, POLICY_AB_UNREDACTED_READ),
+            staged_slot: d.staged_slot,
+            restore_slot,
+            lease_expires_epoch_ms: 0,
+            outcome: d.outcome,
+            rollback_reason: None,
+            tainted: d.outcome == GateOutcome::Tainted,
+            tests: Vec::new(),
+        }
+    }
+
+    fn upsert_app_deployments_from_sorted(&mut self, sorted: &[&DeploymentDto]) {
+        for d in sorted {
+            let repo = RepoId::new(&d.owner, &d.repo);
+            let app = app_key(&d.service, &repo, &d.deployment_id);
+            let summary = self.summary_from_dto(d);
+            let hist = self.app_history.entry(app.clone()).or_default();
+            if let Some(slot) = hist.iter_mut().find(|h| h.deployment_id == d.deployment_id) {
+                *slot = summary;
+            } else {
+                hist.push(summary);
+            }
+            if !self.app_latest.contains_key(&app) {
+                self.app_latest.insert(app.clone(), d.deployment_id.clone());
+                self.ab_deployments
+                    .insert(app, self.deployment_gate_from_dto(d));
+            }
+        }
+        if !self.ab_deployments.is_empty()
+            && self
+                .selected_application
+                .as_ref()
+                .is_none_or(|app| !self.ab_deployments.contains_key(app))
+        {
+            self.selected_application = self.ab_deployments.keys().next().cloned();
+        }
+    }
+
+    fn all_deployments(&mut self, list: &[DeploymentDto]) -> bool {
+        self.loaded = true;
+        self.ensure_aux_defaults();
+        if list.is_empty() && self.source == DataSource::Live {
+            if !self.registry.canaries.is_empty() {
+                self.refresh_live_cd();
+                self.refresh_live_logs();
+                return true;
+            }
+            let mut changed = false;
+            changed |= clear_map_if(&mut self.ab_deployments);
+            changed |= clear_map_if(&mut self.app_history);
+            changed |= clear_map_if(&mut self.app_latest);
+            changed |= clear_opt_if(&mut self.selected_application);
+            return changed;
+        }
+        let mut sorted: Vec<&DeploymentDto> = list.iter().collect();
+        sorted.sort_by(|a, b| {
+            b.started_epoch_ms
+                .cmp(&a.started_epoch_ms)
+                .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+        });
+        let mut next_ab = BTreeMap::new();
+        let mut next_hist: BTreeMap<String, Vec<DeploymentSummary>> = BTreeMap::new();
+        let mut next_latest = BTreeMap::new();
+        let mut seen_repos = BTreeSet::new();
+        for d in &sorted {
+            let repo = RepoId::new(&d.owner, &d.repo);
+            let app = app_key(&d.service, &repo, &d.deployment_id);
+            let summary = self.summary_from_dto(d);
+            next_hist.entry(app.clone()).or_default().push(summary);
+            if !next_latest.contains_key(&app) {
+                next_latest.insert(app.clone(), d.deployment_id.clone());
+                next_ab.insert(app, self.deployment_gate_from_dto(d));
+            }
+            if seen_repos.insert(repo.clone()) {
+                if let Some(r) = self.repos.get_mut(&repo) {
+                    r.cd = Some(CdScore {
+                        deployment_id: d.deployment_id.clone(),
+                        active_slot: d.active_slot,
+                        outcome: d.outcome,
+                        it_passed: d.it_passed,
+                        it_total: d.it_total,
+                    });
+                }
+            }
+        }
+        self.ab_deployments = next_ab;
+        self.app_history = next_hist;
+        self.app_latest = next_latest;
+        if self
+            .selected_application
+            .as_ref()
+            .is_none_or(|app| !self.ab_deployments.contains_key(app))
+        {
+            self.selected_application = self.ab_deployments.keys().next().cloned();
+        }
+        let ids: Vec<String> = self.app_latest.values().cloned().collect();
+        for id in ids {
+            self.refresh_cd(&id);
+        }
+        if self.source == DataSource::Live {
+            self.refresh_live_logs();
+        }
+        true
+    }
+
     fn deployments(&mut self, repo: &RepoId, list: &[DeploymentDto]) -> bool {
         self.loaded = true;
         self.ensure_aux_defaults();
@@ -5258,22 +5700,13 @@ impl Store {
             return true;
         }
         let mut sorted: Vec<&DeploymentDto> = list.iter().collect();
-        sorted.sort_by_key(|a| std::cmp::Reverse(a.started_epoch_ms));
-        let history: Vec<DeploymentSummary> = sorted
-            .iter()
-            .map(|d| {
-                self.gates.get(&d.deployment_id).map_or_else(
-                    || DeploymentSummary {
-                        deployment_id: d.deployment_id.clone(),
-                        artifact_digest: d.artifact_digest.clone(),
-                        it_passed: d.it_passed,
-                        it_total: d.it_total,
-                        outcome: d.outcome,
-                    },
-                    DeploymentGate::summary,
-                )
-            })
-            .collect();
+        sorted.sort_by(|a, b| {
+            b.started_epoch_ms
+                .cmp(&a.started_epoch_ms)
+                .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+        });
+        let history: Vec<DeploymentSummary> =
+            sorted.iter().map(|d| self.summary_from_dto(d)).collect();
         if let Some(first) = sorted.first() {
             self.latest
                 .insert(repo.clone(), first.deployment_id.clone());
@@ -5293,6 +5726,7 @@ impl Store {
             }
         }
         self.history.insert(repo.clone(), history);
+        self.upsert_app_deployments_from_sorted(&sorted);
         let latest = self.latest.get(repo).cloned();
         if let Some(id) = latest {
             self.refresh_cd(&id);
@@ -5325,7 +5759,7 @@ impl Store {
             repo: resolved_repo.clone(),
             service: d.service,
             artifact_digest: d.artifact_digest,
-            target_node: sanitize_public_log(&d.target_node),
+            target_node: format_log_for_auth(&d.target_node, &self.auth, POLICY_AB_UNREDACTED_READ),
             staged_slot: d.staged_slot,
             restore_slot: d.restore_slot,
             lease_expires_epoch_ms: d.lease_expires_epoch_ms,
@@ -5341,14 +5775,31 @@ impl Store {
                     state: t.state,
                     duration_ms: t.duration_ms,
                     crate_name: t.crate_name,
-                    log_excerpt: t.log_excerpt.map(|l| sanitize_public_log(&l)),
+                    log_excerpt: t
+                        .log_excerpt
+                        .map(|l| format_log_for_auth(&l, &self.auth, POLICY_AB_UNREDACTED_READ)),
                 })
                 .collect(),
         };
-        self.gates.insert(id.clone(), gate);
+        let app = app_key(&gate.service, &gate.repo, &id);
+        let gate_summary = gate.summary();
+        self.gates.insert(id.clone(), gate.clone());
         self.latest
             .entry(resolved_repo)
             .or_insert_with(|| id.clone());
+        if self.app_latest.get(&app).is_none_or(|cur| cur == &id) {
+            self.app_latest.insert(app.clone(), id.clone());
+            self.ab_deployments.insert(app.clone(), gate);
+        }
+        let app_hist = self.app_history.entry(app.clone()).or_default();
+        if let Some(entry) = app_hist.iter_mut().find(|h| h.deployment_id == id) {
+            *entry = gate_summary;
+        } else {
+            app_hist.push(gate_summary);
+        }
+        if self.selected_application.is_none() {
+            self.selected_application = Some(app);
+        }
         self.refresh_cd(&id);
         if self.source == DataSource::Live {
             self.refresh_live_cd();
@@ -5377,21 +5828,40 @@ impl Store {
     }
 
     fn with_gate(&mut self, id: &str, f: impl FnOnce(&mut DeploymentGate)) -> bool {
-        let Some(g) = self.gates.get_mut(id) else {
-            return false;
-        };
-        let before = g.clone();
-        f(g);
-        let changed = *g != before;
-        if changed {
-            self.refresh_cd(id);
+        if let Some(g) = self.gates.get_mut(id) {
+            let before = g.clone();
+            f(g);
+            let changed = *g != before;
+            if changed {
+                self.refresh_cd(id);
+            }
+            return changed;
         }
-        changed
+        if let Some((app, g)) = self
+            .ab_deployments
+            .iter_mut()
+            .find(|(_, g)| g.deployment_id == id)
+        {
+            let app_name = app.clone();
+            let before = g.clone();
+            f(g);
+            let changed = *g != before;
+            if changed {
+                let summary = g.summary();
+                if let Some(hist) = self.app_history.get_mut(&app_name) {
+                    if let Some(e) = hist.iter_mut().find(|e| e.deployment_id == id) {
+                        *e = summary;
+                    }
+                }
+            }
+            return changed;
+        }
+        false
     }
 
     /// Propagate a gate into its history entry and the repo's CD score.
     fn refresh_cd(&mut self, id: &str) {
-        let Some(g) = self.gates.get(id) else {
+        let Some(g) = self.gates.get(id).cloned() else {
             return;
         };
         let summary = g.summary();
@@ -5399,6 +5869,15 @@ impl Store {
             if let Some(e) = h.iter_mut().find(|e| e.deployment_id == id) {
                 *e = summary.clone();
             }
+        }
+        let app = app_key(&g.service, &g.repo, id);
+        if let Some(h) = self.app_history.get_mut(&app) {
+            if let Some(e) = h.iter_mut().find(|e| e.deployment_id == id) {
+                *e = summary.clone();
+            }
+        }
+        if self.app_latest.get(&app).map(String::as_str) == Some(id) {
+            self.ab_deployments.insert(app, g.clone());
         }
         let target_repo = if self.repos.contains_key(&g.repo) {
             Some(g.repo.clone())
@@ -5484,14 +5963,18 @@ impl Store {
                 .count(),
         )
         .unwrap_or(u32::MAX);
-        let ab_deploy = u32::try_from(
-            self.repos
-                .values()
-                .filter_map(|r| r.cd.as_ref())
-                .filter(|c| matches!(c.outcome, GateOutcome::RolledBack | GateOutcome::Tainted))
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        let mut ab_failed_ids: BTreeSet<&str> = self
+            .ab_deployments
+            .values()
+            .filter(|g| matches!(g.outcome, GateOutcome::RolledBack | GateOutcome::Tainted))
+            .map(|g| g.deployment_id.as_str())
+            .collect();
+        for c in self.repos.values().filter_map(|r| r.cd.as_ref()) {
+            if matches!(c.outcome, GateOutcome::RolledBack | GateOutcome::Tainted) {
+                ab_failed_ids.insert(c.deployment_id.as_str());
+            }
+        }
+        let ab_deploy = u32::try_from(ab_failed_ids.len()).unwrap_or(u32::MAX);
         let repository = u32::try_from(
             self.registry
                 .canaries
@@ -5590,30 +6073,47 @@ impl Store {
             }
             Some(t)
         });
-        let parent = selection.as_ref().map(|s| &s.repo);
-        let resolved_cd_repo = parent.and_then(|p| {
-            if self.latest.contains_key(p) {
-                Some(p)
-            } else {
-                self.latest
-                    .keys()
-                    .find(|k| service_matches_repo(&k.repo, &p.repo))
-            }
-        });
-        let gate = resolved_cd_repo
-            .and_then(|p| self.latest.get(p))
-            .and_then(|id| self.gates.get(id))
-            .cloned();
-        let history = resolved_cd_repo
-            .and_then(|p| self.history.get(p))
-            .cloned()
-            .unwrap_or_default();
+        let ab_deployments: Vec<DeploymentGate> = self.ab_deployments.values().cloned().collect();
+        let selected_application = self.selected_application.clone();
+        let active_app = self.active_application();
+        let (gate, history) = if let Some(app) = active_app {
+            let gate = self
+                .app_latest
+                .get(app)
+                .and_then(|id| self.gates.get(id))
+                .or_else(|| self.ab_deployments.get(app))
+                .cloned();
+            let history = self.app_history.get(app).cloned().unwrap_or_default();
+            (gate, history)
+        } else {
+            let parent = selection.as_ref().map(|s| &s.repo);
+            let resolved_cd_repo = parent.and_then(|p| {
+                if self.latest.contains_key(p) {
+                    Some(p)
+                } else {
+                    self.latest
+                        .keys()
+                        .find(|k| service_matches_repo(&k.repo, &p.repo))
+                }
+            });
+            let gate = resolved_cd_repo
+                .and_then(|p| self.latest.get(p))
+                .and_then(|id| self.gates.get(id))
+                .cloned();
+            let history = resolved_cd_repo
+                .and_then(|p| self.history.get(p))
+                .cloned()
+                .unwrap_or_default();
+            (gate, history)
+        };
         ViewModel {
             source: self.source.clone(),
             repos: self.repos.values().cloned().collect(),
             selection,
             topology,
             gate,
+            ab_deployments,
+            selected_application,
             history,
             nodes: self.nodes.values().cloned().collect(),
             stale_since_epoch_ms: None,
@@ -5670,7 +6170,7 @@ fn compact_station_label(id: &str, label: &str) -> String {
     }
 }
 
-fn trace_from_dto(d: TraceDto) -> PurePathTrace {
+fn trace_from_dto(d: TraceDto, auth: &AuthState) -> PurePathTrace {
     let duration_ms = d.effective_duration_ms();
     let error = d.effective_error();
     let domain = if d.domain.is_empty() {
@@ -5689,7 +6189,7 @@ fn trace_from_dto(d: TraceDto) -> PurePathTrace {
     PurePathTrace {
         trace_id: d.trace_id,
         root_service: d.root_service,
-        root_operation: sanitize_public_log(&d.root_operation),
+        root_operation: format_log_for_auth(&d.root_operation, auth, POLICY_OBS_UNREDACTED_READ),
         domain,
         duration_ms,
         error,
@@ -5704,7 +6204,7 @@ fn trace_from_dto(d: TraceDto) -> PurePathTrace {
                     span_id: s.span_id,
                     parent_span_id: s.parent_span_id,
                     service: s.service,
-                    operation: sanitize_public_log(&s.operation),
+                    operation: format_log_for_auth(&s.operation, auth, POLICY_OBS_UNREDACTED_READ),
                     start_offset_us: s.start_offset_us,
                     duration_us: s.duration_us,
                     self_time_us: if s.self_time_us > 0 {
@@ -5714,7 +6214,11 @@ fn trace_from_dto(d: TraceDto) -> PurePathTrace {
                     },
                     critical_path: s.critical_path,
                     error: sp_err,
-                    hardware_class: sanitize_public_log(&s.hardware_class),
+                    hardware_class: format_log_for_auth(
+                        &s.hardware_class,
+                        auth,
+                        POLICY_OBS_UNREDACTED_READ,
+                    ),
                 }
             })
             .collect(),
@@ -5810,6 +6314,8 @@ fn sanitize_view_for_auth(v: &mut ViewModel, auth: &AuthState) -> bool {
     }
     if !auth_can_access_area(auth, Area::AbDeploy) {
         scrubbed |= clear_opt_if(&mut v.gate);
+        scrubbed |= clear_vec_if(&mut v.ab_deployments);
+        scrubbed |= clear_opt_if(&mut v.selected_application);
         scrubbed |= clear_vec_if(&mut v.history);
         scrubbed |= clear_vec_if(&mut v.leases);
         for r in &mut v.repos {
@@ -5817,6 +6323,9 @@ fn sanitize_view_for_auth(v: &mut ViewModel, auth: &AuthState) -> bool {
         }
     } else if !auth_has_policy(auth, "ab:gate.logs.read") {
         if let Some(g) = v.gate.as_mut() {
+            scrubbed |= clear_vec_if(&mut g.tests);
+        }
+        for g in &mut v.ab_deployments {
             scrubbed |= clear_vec_if(&mut g.tests);
         }
     }
@@ -5933,12 +6442,18 @@ fn badges_of_view(v: &ViewModel) -> AreaBadges {
             )
         })
         .count();
-    let ab_deploy = v
-        .repos
+    let mut ab_failed_ids: BTreeSet<&str> = v
+        .ab_deployments
         .iter()
-        .filter_map(|r| r.cd.as_ref())
-        .filter(|c| matches!(c.outcome, GateOutcome::RolledBack | GateOutcome::Tainted))
-        .count();
+        .filter(|g| matches!(g.outcome, GateOutcome::RolledBack | GateOutcome::Tainted))
+        .map(|g| g.deployment_id.as_str())
+        .collect();
+    for c in v.repos.iter().filter_map(|r| r.cd.as_ref()) {
+        if matches!(c.outcome, GateOutcome::RolledBack | GateOutcome::Tainted) {
+            ab_failed_ids.insert(c.deployment_id.as_str());
+        }
+    }
+    let ab_deploy = ab_failed_ids.len();
     let repository = v
         .registry
         .canaries
