@@ -13,10 +13,7 @@ use mu_console_protocol::dto::{
     SmartscapeDto, StoreStatusDto, SubsystemId, SubsystemStatus, SubsystemStatusEntryDto,
     TaintedDigestDto, TaintedDto, TopologyDto, TraceDto, UserProfileDto,
 };
-use mu_console_protocol::{
-    sanitize_ansi_log_lines, CanaryBundleState, CdLease, ConsoleSkin, CrtFont, LogSeverity, RepoId,
-    DEFAULT_MAX_JOB_LOG_LINES,
-};
+use mu_console_protocol::{CanaryBundleState, CdLease, ConsoleSkin, CrtFont, LogSeverity, RepoId};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -31,6 +28,7 @@ pub enum FetchKind {
     CiQueue,
     Summary(RepoId),
     Topology(RepoId),
+    AllDeployments,
     Deployments(RepoId),
     CdRuns {
         repo: RepoId,
@@ -832,6 +830,7 @@ pub fn parse_fetch(kind: &FetchKind, body: &str) -> Result<Input, String> {
         FetchKind::CiQueue => Input::CiQueue(json::<CiQueueDto>(body)?),
         FetchKind::Summary(_) => Input::Summary(json::<RepoSummaryDto>(body)?),
         FetchKind::Topology(_) => Input::Topology(json::<TopologyDto>(body)?),
+        FetchKind::AllDeployments => Input::AllDeployments(json::<Vec<DeploymentDto>>(body)?),
         FetchKind::Deployments(repo) => Input::Deployments {
             repo: repo.clone(),
             list: json::<Vec<DeploymentDto>>(body)?,
@@ -1018,9 +1017,9 @@ pub fn parse_fetch(kind: &FetchKind, body: &str) -> Result<Input, String> {
         FetchKind::JobDetail(_) => {
             Input::JobDetail(json::<CiQueueJobRecordDto>(body)?.into_unwrapped())
         }
-        FetchKind::JobLog(job_id) => Input::JobLog {
+        FetchKind::JobLog(job_id) => Input::JobLogRaw {
             job_id: *job_id,
-            lines: sanitize_ansi_log_lines(body, DEFAULT_MAX_JOB_LOG_LINES),
+            raw: body.to_owned(),
         },
         other => return parse_m2_fetch(other, body),
     })
@@ -1674,6 +1673,13 @@ pub(crate) mod tests {
         };
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].outcome, GateOutcome::Promoted);
+
+        let Input::AllDeployments(all_list) =
+            parse_fetch(&FetchKind::AllDeployments, cd_deployments).expect("all deployments")
+        else {
+            panic!("kind");
+        };
+        assert_eq!(all_list, list);
 
         let cd_gate = r#"{
           "deployment_id": "dep-7f3c",

@@ -4454,3 +4454,516 @@ fn preferred_repo_hint_validation_deferred_private_and_repos_changed_reconciliat
         }
     )));
 }
+
+#[test]
+fn ab_deploy_multi_application_catalog_and_switching_without_ci_repos() {
+    use mu_console_protocol::dto::AuthSessionDto;
+    use mu_console_protocol::AbDeploySubView;
+
+    let mut eng = Engine::new(901);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+
+    // Operator has ONLY A|B Deploy policies — zero `ci:repos.*` policy and no repo selection.
+    let ab_only_session = AuthSessionDto {
+        authenticated: true,
+        github_login: Some("ab-op".into()),
+        invite_bound: true,
+        passkey_count: 1,
+        baseline_role: Some("ab-operator".into()),
+        bound_roles: vec!["ab-operator".into()],
+        active_policies: vec![
+            "ab:slots.read".into(),
+            "ab:gate.logs.read".into(),
+            "ab:rollback".into(),
+        ],
+        ..AuthSessionDto::default()
+    };
+    let boot_fx = eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&ab_only_session).unwrap()),
+        10,
+    );
+    assert!(boot_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::AllDeployments,
+            url,
+        } if url == "/api/cd/deployments?limit=8"
+    )));
+    assert!(!boot_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::Repos
+                | FetchKind::Summary(_)
+                | FetchKind::Topology(_)
+                | FetchKind::Deployments(_),
+            ..
+        }
+    )));
+    assert!(eng.store().selection().is_none());
+
+    // Entering any Area::AbDeploy subview dispatches FetchKind::AllDeployments.
+    for sv in [
+        AbDeploySubView::IntegrationGate,
+        AbDeploySubView::DeploymentsSlots,
+        AbDeploySubView::GateTestLogs,
+        AbDeploySubView::ActiveLeases,
+    ] {
+        let sv_fx = eng.handle(UiCommand::SelectSubView(SubView::AbDeploy(sv)), 15);
+        assert!(
+            sv_fx.iter().any(|e| matches!(
+                e,
+                Effect::Fetch {
+                    kind: FetchKind::AllDeployments,
+                    url,
+                } if url == "/api/cd/deployments?limit=8"
+            )),
+            "expected AllDeployments on entering {sv:?}"
+        );
+    }
+
+    // Deliver multi-application /api/cd/deployments payload.
+    let all_deps_json = r#"[
+        {
+            "deployment_id": "dep-c1",
+            "owner": "LMA1980",
+            "repo": "mu-console",
+            "service": "mu-console",
+            "artifact_digest": "sha256:c111",
+            "target_node": "node-a",
+            "active_slot": "a",
+            "staged_slot": "b",
+            "outcome": "promoted",
+            "it_passed": 4,
+            "it_total": 4,
+            "started_epoch_ms": 1000
+        },
+        {
+            "deployment_id": "dep-r1",
+            "owner": "LMA1980",
+            "repo": "mu-registry",
+            "service": "mu-registry",
+            "artifact_digest": "sha256:r111",
+            "target_node": "node-b",
+            "active_slot": "a",
+            "staged_slot": "b",
+            "outcome": "tainted",
+            "it_passed": 1,
+            "it_total": 3,
+            "started_epoch_ms": 2500
+        },
+        {
+            "deployment_id": "dep-c2",
+            "owner": "LMA1980",
+            "repo": "mu-console",
+            "service": "mu-console",
+            "artifact_digest": "sha256:c222",
+            "target_node": "node-a",
+            "active_slot": "b",
+            "staged_slot": "a",
+            "outcome": "pending",
+            "it_passed": 2,
+            "it_total": 4,
+            "started_epoch_ms": 3000
+        }
+    ]"#;
+    let deps_fx = eng.on_fetch(&FetchKind::AllDeployments, Ok(all_deps_json.into()), 20);
+    // Deterministic alphabetical catalog: "mu-console" selected first -> fetches Gate("dep-c2").
+    assert!(deps_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::Gate(id),
+            url,
+        } if id == "dep-c2" && url == "/api/cd/deployments/dep-c2/gate"
+    )));
+    let v1 = eng.store().view();
+    assert_eq!(v1.selected_application.as_deref(), Some("mu-console"));
+    assert_eq!(
+        v1.ab_deployments
+            .iter()
+            .map(|d| d.service.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mu-console", "mu-registry"]
+    );
+    assert_eq!(
+        v1.history
+            .iter()
+            .map(|h| h.deployment_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dep-c2", "dep-c1"]
+    );
+    assert_eq!(eng.store().badges().ab_deploy, 1);
+
+    // Fetch gate details for dep-c2.
+    let gate_c2_json = r#"{
+        "deployment_id": "dep-c2",
+        "owner": "LMA1980",
+        "repo": "mu-console",
+        "service": "mu-console",
+        "artifact_digest": "sha256:c222",
+        "target_node": "node-a",
+        "staged_slot": "a",
+        "restore_slot": "b",
+        "lease_expires_epoch_ms": 99000,
+        "outcome": "pending",
+        "tainted": false,
+        "tests": [{"name": "it_smoke", "critical": true, "state": "passed", "duration_ms": 120}]
+    }"#;
+    eng.on_fetch(
+        &FetchKind::Gate("dep-c2".into()),
+        Ok(gate_c2_json.into()),
+        25,
+    );
+    assert_eq!(
+        eng.store()
+            .view()
+            .gate
+            .as_ref()
+            .map(|g| g.deployment_id.as_str()),
+        Some("dep-c2")
+    );
+
+    // Switch active application to mu-registry -> fetches Gate("dep-r1") and updates gate/history.
+    let sel_fx = eng.handle(UiCommand::SelectApplication(Some("mu-registry".into())), 30);
+    assert!(sel_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::Gate(id),
+            ..
+        } if id == "dep-r1"
+    )));
+    let gate_r1_json = r#"{
+        "deployment_id": "dep-r1",
+        "owner": "LMA1980",
+        "repo": "mu-registry",
+        "service": "mu-registry",
+        "artifact_digest": "sha256:r111",
+        "target_node": "node-b",
+        "staged_slot": "b",
+        "restore_slot": "a",
+        "lease_expires_epoch_ms": 50000,
+        "outcome": "tainted",
+        "tainted": true,
+        "tests": [{"name": "it_cas_put", "critical": true, "state": "failed", "duration_ms": 340}]
+    }"#;
+    eng.on_fetch(
+        &FetchKind::Gate("dep-r1".into()),
+        Ok(gate_r1_json.into()),
+        35,
+    );
+    let v2 = eng.store().view();
+    assert_eq!(v2.selected_application.as_deref(), Some("mu-registry"));
+    assert_eq!(
+        v2.gate
+            .as_ref()
+            .map(|g| (g.deployment_id.as_str(), g.tests.len())),
+        Some(("dep-r1", 1))
+    );
+    assert_eq!(
+        v2.history
+            .iter()
+            .map(|h| h.deployment_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dep-r1"]
+    );
+
+    // AbRollback completion dispatches FetchKind::AllDeployments even with no selection.repo.
+    let rb_fx = eng.on_fetch(
+        &FetchKind::AbRollback {
+            deployment_id: "dep-r1".into(),
+            note: None,
+        },
+        Ok(
+            r#"{"deployment_id":"dep-r1","restored_slot":"a","tainted_digest":"sha256:r111"}"#
+                .into(),
+        ),
+        40,
+    );
+    assert!(rb_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::AllDeployments,
+            ..
+        }
+    )));
+
+    // Unknown CD deployment SSE event dispatches FetchKind::AllDeployments.
+    let sse_fx = eng.on_stream_chunk(
+        StreamId::Cd,
+        b"event: it_progress\ndata: {\"deployment_id\":\"dep-new-99\",\"test_name\":\"it_boot\",\"critical\":true,\"state\":\"running\",\"duration_ms\":10,\"timestamp_epoch_ms\":45}\n\n",
+        45,
+    );
+    assert!(sse_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::AllDeployments,
+            ..
+        }
+    )));
+
+    // Clearing explicit selection clears ViewModel.selected_application while resolving default app.
+    eng.handle(UiCommand::SelectApplication(None), 50);
+    let v3 = eng.store().view();
+    assert_eq!(v3.selected_application, None);
+    assert_eq!(
+        v3.gate.as_ref().map(|g| g.deployment_id.as_str()),
+        Some("dep-c2")
+    );
+
+    // Revoking Area::AbDeploy scrubs ab_deployments, selected_application, gate, and history fail-closed.
+    let revoked_ab = AuthSessionDto {
+        active_policies: vec!["system:status.read".into()],
+        ..ab_only_session
+    };
+    eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&revoked_ab).unwrap()),
+        60,
+    );
+    let v4 = eng.store().view();
+    assert!(v4.ab_deployments.is_empty());
+    assert_eq!(v4.selected_application, None);
+    assert!(v4.gate.is_none());
+    assert!(v4.history.is_empty());
+    assert_eq!(eng.store().badges().ab_deploy, 0);
+}
+
+#[test]
+fn unredacted_read_log_normalization_and_reactive_elevation_expiry_transitions() {
+    use mu_console_protocol::dto::AuthSessionDto;
+    use mu_console_protocol::{RoleActivationDto, RoleLeaseView, RoleSpecDto, StepUpRequirement};
+
+    let mut eng = Engine::new(940);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+
+    let baseline_role = RoleSpecDto {
+        id: "operator".into(),
+        display_name: Some("Operator".into()),
+        description: "Baseline".into(),
+        activation: RoleActivationDto::pinned_baseline(),
+        step_up: StepUpRequirement::None,
+    };
+    let diag_role = RoleSpecDto {
+        id: "obs-diag".into(),
+        display_name: Some("Obs Diagnostics".into()),
+        description: "Timed Obs Diagnostics".into(),
+        activation: RoleActivationDto::timed(10, 10),
+        step_up: StepUpRequirement::Passkey,
+    };
+
+    // 1. Baseline session (no *:unredacted.read): paths/IPs/hosts truncated, creds scrubbed.
+    let baseline_session = AuthSessionDto {
+        authenticated: true,
+        github_login: Some("alice".into()),
+        invite_bound: true,
+        passkey_count: 1,
+        baseline_role: Some("operator".into()),
+        bound_roles: vec!["operator".into(), "obs-diag".into()],
+        active_roles: vec![baseline_role.clone()],
+        active_policies: vec![
+            "system:status.read".into(),
+            "obs:logs.read".into(),
+            "ci:queue.read".into(),
+            "ci:jobs.read".into(),
+            "ci:jobs.logs.read".into(),
+            "reg:canaries.read".into(),
+        ],
+        ..AuthSessionDto::default()
+    };
+    eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&baseline_session).unwrap()),
+        10,
+    );
+
+    let raw_obs_logs = r#"[
+        {
+            "timestamp_ms": 1700000100000,
+            "severity": "INFO",
+            "service": "muregist",
+            "span_id": "sp-1",
+            "trace_id": "tr-reg-1",
+            "message": "\u001b[32m  POST /api/v1/crates/new path=/var/lib/muregist/cas/blobs host=node-a.internal ip=10.20.30.40 Authorization: Bearer supersecret999  \u001b[0m"
+        }
+    ]"#;
+    eng.on_fetch(&FetchKind::ObsLogs, Ok(raw_obs_logs.into()), 15);
+    let base_msg = &eng.store().view().observe.logs[0].message;
+    assert!(!base_msg.contains('\x1b'));
+    assert!(!base_msg.contains("supersecret999"));
+    assert!(base_msg.contains("Bearer [REDACTED]"));
+    assert!(base_msg.contains(".../crates/new"));
+    assert!(!base_msg.contains("/api/v1/crates/new"));
+    assert!(!base_msg.contains(".internal"));
+    assert!(!base_msg.contains("10.20.30.40"));
+
+    // Baseline CI job log also truncates deep build paths.
+    let raw_ci_queue = r#"{
+        "active_jobs": [{
+            "job": { "id": "501", "repo_name": "LMA1980/mu-console", "ref_name": "main", "commit_sha": "abc12345" },
+            "status": { "state": "running", "details": { "duration_secs": 5, "exit_code": 0 } },
+            "stages": []
+        }],
+        "queued_jobs": [],
+        "recent_jobs": []
+    }"#;
+    eng.on_fetch(&FetchKind::CiQueue, Ok(raw_ci_queue.into()), 16);
+    let raw_job_log = "\x1b[33m  Building /var/lib/action-runner/work/repo/target token=secret_tok_123  \x1b[0m\n";
+    eng.on_fetch(&FetchKind::JobLog(501), Ok(raw_job_log.into()), 17);
+    let base_job_line = &eng.store().view().ci_jobs[0].raw_log_lines[0];
+    assert!(base_job_line.contains(".../repo/target"));
+    assert!(!base_job_line.contains("/var/lib/action-runner"));
+    assert!(!base_job_line.contains("secret_tok_123"));
+
+    // 2. Role elevation adds timed `obs:unredacted.read` + `ci:unredacted.read`:
+    //    must invalidate cached redacted buffers, clear IDB, and trigger re-sync fetches.
+    let elevated_session = AuthSessionDto {
+        active_roles: vec![baseline_role, diag_role],
+        leases: vec![RoleLeaseView {
+            role_id: "obs-diag".into(),
+            display_name: Some("Obs Diagnostics".into()),
+            activated_at_ms: 20,
+            last_activity_at_ms: 20,
+            hard_ttl_secs: 10,
+            idle_ttl_secs: 10,
+            seconds_remaining: 10,
+            hard_expires_at_ms: 10_020,
+            idle_timer: 10,
+            idle_expires_at_ms: 10_020,
+            ..RoleLeaseView::default()
+        }],
+        active_policies: vec![
+            "system:status.read".into(),
+            "obs:logs.read".into(),
+            "obs:unredacted.read".into(),
+            "ci:queue.read".into(),
+            "ci:jobs.read".into(),
+            "ci:jobs.logs.read".into(),
+            "ci:unredacted.read".into(),
+            "reg:canaries.read".into(),
+        ],
+        ..baseline_session.clone()
+    };
+    let elev_fx = eng.on_fetch(
+        &FetchKind::AuthElevateFinish {
+            role_id: "obs-diag".into(),
+            assertion_json: "{}".into(),
+        },
+        Ok(serde_json::to_string(&elevated_session).unwrap()),
+        20,
+    );
+    assert!(elev_fx.contains(&Effect::ClearObsLogCache));
+    assert!(elev_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+    assert!(elev_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::JobLog(501),
+            ..
+        }
+    )));
+    assert!(eng.store().view().observe.logs.is_empty());
+    assert!(eng.store().view().ci_jobs[0].raw_log_lines.is_empty());
+
+    // Re-fetched unredacted logs preserve paths/URIs/hosts/IPs while keeping ANSI/trim/cred scrub.
+    eng.on_fetch(&FetchKind::ObsLogs, Ok(raw_obs_logs.into()), 25);
+    let unredacted_msg = &eng.store().view().observe.logs[0].message;
+    assert!(!unredacted_msg.contains('\x1b'));
+    assert!(!unredacted_msg.contains("supersecret999"));
+    assert!(unredacted_msg.contains("Bearer [REDACTED]"));
+    assert!(unredacted_msg.contains("/api/v1/crates/new"));
+    assert!(unredacted_msg.contains("/var/lib/muregist/cas/blobs"));
+    assert!(unredacted_msg.contains("node-a.internal"));
+    assert!(unredacted_msg.contains("10.20.30.40"));
+    assert!(!unredacted_msg.contains(".../crates/new"));
+
+    eng.on_fetch(&FetchKind::JobLog(501), Ok(raw_job_log.into()), 26);
+    let unredacted_job_line = &eng.store().view().ci_jobs[0].raw_log_lines[0];
+    assert!(unredacted_job_line.contains("/var/lib/action-runner/work/repo/target"));
+    assert!(!unredacted_job_line.contains("secret_tok_123"));
+
+    // 3. Timed lease expiry immediately scrubs unredacted caches, clears IDB, and re-fetches.
+    let exp_fx = eng.tick(10_020);
+    assert!(exp_fx.contains(&Effect::ClearObsLogCache));
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::AuthSession,
+            ..
+        }
+    )));
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::JobLog(501),
+            ..
+        }
+    )));
+    assert!(eng.store().view().observe.logs.is_empty());
+    assert!(eng.store().view().ci_jobs[0].raw_log_lines.is_empty());
+
+    // Subsequent ObsLogs fetch re-applies truncation once lease expired.
+    eng.on_fetch(&FetchKind::ObsLogs, Ok(raw_obs_logs.into()), 10_030);
+    let re_redacted_msg = &eng.store().view().observe.logs[0].message;
+    assert!(re_redacted_msg.contains(".../crates/new"));
+    assert!(!re_redacted_msg.contains("/api/v1/crates/new"));
+
+    // 4. Source-matched `reg:unredacted.read` unmasks `muregist` OTel logs and canary taint reasons
+    //    even without `obs:unredacted.read`.
+    let reg_unredacted_session = AuthSessionDto {
+        active_policies: vec![
+            "system:status.read".into(),
+            "obs:logs.read".into(),
+            "reg:canaries.read".into(),
+            "reg:unredacted.read".into(),
+        ],
+        ..baseline_session
+    };
+    let reg_fx = eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&reg_unredacted_session).unwrap()),
+        10_040,
+    );
+    assert!(reg_fx.contains(&Effect::ClearObsLogCache));
+    assert!(reg_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::RegCanaries,
+            ..
+        }
+    )));
+    eng.on_fetch(&FetchKind::ObsLogs, Ok(raw_obs_logs.into()), 10_045);
+    assert!(eng.store().view().observe.logs[0]
+        .message
+        .contains("/api/v1/crates/new"));
+
+    let raw_canaries = r#"[{
+        "bundle_id": "cny-1",
+        "owner": "LMA1980",
+        "repo": "mu-registry",
+        "service": "muregist",
+        "artifact_digest": "sha256:abc",
+        "state": "tainted",
+        "taint_reason": "Failed probe at /var/lib/muregist/cas/blobs",
+        "deployment_id": "dep-r1",
+        "trace_id": "tr-reg-1"
+    }]"#;
+    eng.on_fetch(&FetchKind::RegCanaries, Ok(raw_canaries.into()), 10_046);
+    assert_eq!(
+        eng.store().view().registry.canaries[0]
+            .taint_reason
+            .as_deref(),
+        Some("Failed probe at /var/lib/muregist/cas/blobs")
+    );
+}

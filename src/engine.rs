@@ -24,7 +24,7 @@ use crate::log_cache::{CachedObsLog, OBS_LOG_PAGE_SIZE, OBS_LOG_WINDOW_CAPACITY}
 use crate::offline::{OfflinePolicy, OfflineSnapshot};
 use crate::scenario::{Scenario, ScenarioPlayer};
 use crate::sse::SseParser;
-use crate::store::{auth_can_access_area, auth_has_policy, Input, Store};
+use crate::store::{auth_can_access_area, auth_has_policy, Input, Store, UnredactedRefreshMask};
 
 /// History-strip length requested from `/api/cd/deployments`.
 pub const HISTORY_LIMIT: u32 = 8;
@@ -312,6 +312,12 @@ impl Engine {
             UiCommand::SelectRepo { repo, submodule } => {
                 self.preferred_repo = None;
                 self.select(Selection { repo, submodule }, now_ms, &mut fx);
+            }
+            UiCommand::SelectApplication(app) => {
+                self.store.apply(Input::SelectApplication(app), now_ms);
+                if self.mode == Mode::Live && self.store.can_emit_operational_data() {
+                    self.fetch_active_app_gate(&mut fx);
+                }
             }
             UiCommand::SelectSubView(subview) => {
                 self.active_subview = Some(subview);
@@ -912,6 +918,7 @@ impl Engine {
             FetchKind::Repos,
             FetchKind::ClusterNodes,
             FetchKind::CiQueue,
+            FetchKind::AllDeployments,
             FetchKind::ObsLogs,
             FetchKind::ObsStoreStatus,
             FetchKind::RegPackages,
@@ -1005,10 +1012,12 @@ impl Engine {
                 | AbDeploySubView::DeploymentsSlots
                 | AbDeploySubView::GateTestLogs,
             ) => {
-                self.fetch_selection(fx);
+                self.fetch(FetchKind::AllDeployments, fx);
+                self.fetch_active_app_gate(fx);
                 self.fetch(FetchKind::RegCanaries, fx);
             }
             SubView::AbDeploy(AbDeploySubView::ActiveLeases) => {
+                self.fetch(FetchKind::AllDeployments, fx);
                 self.fetch(FetchKind::Leases, fx);
                 self.fetch(FetchKind::RegCanaries, fx);
             }
@@ -1156,6 +1165,7 @@ impl Engine {
         if self.store.take_force_snapshot() {
             self.out.force_snapshot();
         }
+        let unredacted_refresh = self.store.take_unredacted_refresh();
         let current_login = self
             .store
             .auth()
@@ -1169,7 +1179,7 @@ impl Engine {
             (&self.last_auth_login, &current_login),
             (Some(prev), Some(curr)) if prev != curr
         ) || (self.last_auth_login.is_some() && current_login.is_none());
-        if self.mode == Mode::Live && (!can_cache_obs || user_switched) {
+        if self.mode == Mode::Live && (!can_cache_obs || user_switched || unredacted_refresh.obs) {
             self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
             fx.push(Effect::ClearObsLogCache);
         }
@@ -1190,7 +1200,10 @@ impl Engine {
             self.offline_requested = true;
             fx.push(Effect::LoadOffline);
         }
-        if can_cache_obs && (!prev_allowed || !prev_policies.iter().any(|p| p == "obs:logs.read")) {
+        if can_cache_obs
+            && !unredacted_refresh.obs
+            && (!prev_allowed || !prev_policies.iter().any(|p| p == "obs:logs.read"))
+        {
             fx.push(Effect::ReadObsLogCacheLatest {
                 limit: OBS_LOG_WINDOW_CAPACITY,
                 gen: self.obs_log_query_gen,
@@ -1238,6 +1251,10 @@ impl Engine {
                 self.fetch(kind, fx);
             }
         }
+        let prev_can_ab = prev_allowed
+            && prev_policies
+                .iter()
+                .any(|p| p.split(':').next() == Some(Area::AbDeploy.subsystem().policy_prefix()));
         let gained_any = !prev_allowed
             || self
                 .store
@@ -1245,6 +1262,12 @@ impl Engine {
                 .active_policies
                 .iter()
                 .any(|p| !prev_policies.iter().any(|x| x == p));
+        if !prev_can_ab
+            && self.can_fetch(&FetchKind::AllDeployments)
+            && (!matches!(self.active_subview, Some(SubView::AbDeploy(_))) || !gained_any)
+        {
+            self.push_unique_fetch(FetchKind::AllDeployments, fx);
+        }
         if gained_any {
             self.fetch_selection(fx);
         }
@@ -1261,10 +1284,94 @@ impl Engine {
                 self.fetch_subview(sv, None, fx);
             }
         }
+        if unredacted_refresh.any() {
+            self.handle_unredacted_refresh(unredacted_refresh, fx);
+        }
         if self.store.has_repos_loaded() {
             self.reconcile_selection(false, now_ms, fx);
         }
         self.update_conn(now_ms, fx);
+    }
+
+    fn push_unique_fetch(&self, kind: FetchKind, fx: &mut Vec<Effect>) {
+        if !fx
+            .iter()
+            .any(|e| matches!(e, Effect::Fetch { kind: k, .. } if k == &kind))
+        {
+            self.fetch(kind, fx);
+        }
+    }
+
+    fn handle_unredacted_refresh(&mut self, refresh: UnredactedRefreshMask, fx: &mut Vec<Effect>) {
+        if self.mode != Mode::Live {
+            return;
+        }
+        if refresh.obs {
+            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+            if !fx.contains(&Effect::ClearObsLogCache) {
+                fx.push(Effect::ClearObsLogCache);
+            }
+        }
+        if !self.store.can_emit_operational_data() {
+            return;
+        }
+        if refresh.obs {
+            if let Some(query) = self.active_obs_log_query.clone() {
+                self.push_unique_fetch(
+                    FetchKind::ObsLogsQueryPage {
+                        query,
+                        before: None,
+                        limit: OBS_LOG_PAGE_SIZE,
+                        gen: self.obs_log_query_gen,
+                    },
+                    fx,
+                );
+            } else {
+                self.push_unique_fetch(FetchKind::ObsLogs, fx);
+            }
+            self.push_unique_fetch(FetchKind::ObsTraces, fx);
+            self.push_unique_fetch(FetchKind::ObsProblems, fx);
+            self.push_unique_fetch(FetchKind::ObsMetrics, fx);
+        }
+        if refresh.ci {
+            self.asked_job_details.clear();
+            self.fallback_job_logs.clear();
+            self.push_unique_fetch(FetchKind::CiQueue, fx);
+            if let Some(job_id) = self
+                .selected_job_id
+                .or_else(|| self.store.view().ci_jobs.first().map(|j| j.job_id))
+            {
+                self.push_unique_fetch(FetchKind::JobDetail(job_id), fx);
+                self.fetch_active_job_log(job_id, fx);
+            }
+        }
+        if refresh.reg {
+            self.push_unique_fetch(FetchKind::RegPackages, fx);
+            self.push_unique_fetch(FetchKind::RegCanaries, fx);
+        }
+        if refresh.ab {
+            self.asked_deployments.clear();
+            self.push_unique_fetch(FetchKind::AllDeployments, fx);
+            self.push_unique_fetch(FetchKind::Leases, fx);
+            self.fetch_active_app_gate(fx);
+        }
+        if refresh.cd {
+            if let Some(repo) = self
+                .store
+                .selection()
+                .map(|s| s.repo.clone())
+                .or_else(|| self.store.repo_ids().next().cloned())
+            {
+                self.push_unique_fetch(
+                    FetchKind::CdRuns {
+                        repo,
+                        ecosystem: None,
+                        limit: 25,
+                    },
+                    fx,
+                );
+            }
+        }
     }
 
     fn reconcile_selection(&mut self, from_repos_fetch: bool, now_ms: u64, fx: &mut Vec<Effect>) {
@@ -1355,6 +1462,7 @@ impl Engine {
             FetchKind::CiQueue => paths::CI_QUEUE.to_owned(),
             FetchKind::Summary(r) => paths::summary(&r.owner, &r.repo),
             FetchKind::Topology(r) => paths::topology(&r.owner, &r.repo),
+            FetchKind::AllDeployments => paths::deployments_all(HISTORY_LIMIT),
             FetchKind::Deployments(r) => paths::deployments(&r.owner, &r.repo, HISTORY_LIMIT),
             FetchKind::CdRuns {
                 repo,
@@ -1635,7 +1743,8 @@ impl Engine {
                 // always surface `DataEvent::Error` instead of leaving the UI stuck.
                 let is_optional_probe = matches!(
                     kind,
-                    FetchKind::Deployments(_)
+                    FetchKind::AllDeployments
+                        | FetchKind::Deployments(_)
                         | FetchKind::CdRuns { .. }
                         | FetchKind::Gate(_)
                         | FetchKind::Leases
@@ -1789,8 +1898,10 @@ impl Engine {
                     }
                 }
             }
+            FetchKind::AllDeployments => self.fetch_active_app_gate(&mut fx),
             FetchKind::Deployments(repo) => self.fetch_latest_gate(repo, &mut fx),
             FetchKind::AbRollback { .. } => {
+                self.fetch(FetchKind::AllDeployments, &mut fx);
                 if let Some(sel) = self.store.selection().cloned() {
                     self.fetch(FetchKind::Deployments(sel.repo), &mut fx);
                 }
@@ -1834,14 +1945,22 @@ impl Engine {
     }
 
     /// A CD event named a deployment whose gate is not loaded: a new
-    /// deployment started, so refresh the selected repo's history (once per
-    /// id).
+    /// deployment started, so refresh the deployment catalog (once per id).
     fn on_unknown_deployment(&mut self, id: String, fx: &mut Vec<Effect>) {
         if !self.asked_deployments.insert(id) {
             return;
         }
+        self.fetch(FetchKind::AllDeployments, fx);
         if let Some(sel) = self.store.selection().cloned() {
             self.fetch(FetchKind::Deployments(sel.repo), fx);
+        }
+    }
+
+    fn fetch_active_app_gate(&self, fx: &mut Vec<Effect>) {
+        if let Some(id) = self.store.active_application_latest_deployment() {
+            if !self.store.has_gate(id) {
+                self.fetch(FetchKind::Gate(id.to_owned()), fx);
+            }
         }
     }
 
@@ -2207,9 +2326,13 @@ impl Engine {
         if self.store.take_force_snapshot() {
             self.out.force_snapshot();
         }
+        let unredacted_refresh = self.store.take_unredacted_refresh();
         if self.mode == Mode::Live && self.store.take_session_refresh() {
             self.close_disallowed_streams(&mut fx);
             self.fetch(FetchKind::AuthSession, &mut fx);
+        }
+        if unredacted_refresh.any() {
+            self.handle_unredacted_refresh(unredacted_refresh, &mut fx);
         }
         let dirty = self.store.is_dirty();
         if dirty || self.out.needs_snapshot() || self.out.is_hidden() {
@@ -2318,9 +2441,10 @@ fn can_fetch_for_auth(
         FetchKind::RestartJob(_) => auth_has_policy(auth, "ci:jobs.restart"),
         FetchKind::ResumeJob(_) => auth_has_policy(auth, "ci:jobs.resume"),
         FetchKind::CdRuns { .. } => auth_has_policy(auth, "cd:runs.read"),
-        FetchKind::Deployments(_) | FetchKind::Gate(_) | FetchKind::Leases => {
-            auth_can_access_area(auth, Area::AbDeploy)
-        }
+        FetchKind::AllDeployments
+        | FetchKind::Deployments(_)
+        | FetchKind::Gate(_)
+        | FetchKind::Leases => auth_can_access_area(auth, Area::AbDeploy),
         FetchKind::AbRollback { .. } => auth_has_policy(auth, "ab:rollback"),
         FetchKind::RegPackages => auth_has_policy(auth, "reg:packages.read"),
         FetchKind::RegCanaries => {
