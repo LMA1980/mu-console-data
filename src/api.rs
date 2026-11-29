@@ -1600,9 +1600,14 @@ pub(crate) mod tests {
             panic!("kind");
         };
         assert_eq!(topo.stations[1].label, "CLIPPY");
-        assert_eq!(topo.branches[0].pr_state, PrState::Open);
+        assert_eq!(topo.branches[0].pr_state, PrState::Draft);
+        assert_eq!(topo.branches[0].pr_number, Some(7));
         assert_eq!(topo.branches[0].last_job, Some(topo.trains[0].job_id));
         assert_eq!(topo.trains[0].stage_states[1], StageState::Running);
+        assert_eq!(
+            topo.trains[0].stage_nodes,
+            vec![None, Some("node-a".into()), None]
+        );
 
         // SSE events from ActionRunner-controller.
         let bc = parse_event(
@@ -1619,7 +1624,7 @@ pub(crate) mod tests {
             r#"{"owner":"LMA1980","repo":"railway","ref":"feat/rail","merged":true,"fabric_rev":484}"#,
         )
         .expect("branch_deleted");
-        assert!(matches!(bd, Some(Input::BranchDeleted(b)) if b.fabric_rev == 484));
+        assert!(matches!(bd, Some(Input::BranchDeleted(b)) if b.merged && b.fabric_rev == 484));
 
         let pr = parse_event(
             StreamId::Ci,

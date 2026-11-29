@@ -9,8 +9,8 @@
 
 use mu_console_protocol::dto::{
     BranchCreatedDto, BranchDto, DeploymentDto, GateDto, GateTestDto, ItProgressDto,
-    JobStageChangedDto, LeaseExpiredDto, NodeMembershipChangedDto, PrStateChangedDto, RepoDto,
-    RolledBackDto, StationDto, SubmoduleDto, TaintedDto, TopologyDto, TrainDto,
+    JobStageChangedDto, LeaseExpiredDto, NodeMembershipChangedDto, PrStateChangedDto, PushRunDto,
+    RepoDto, RolledBackDto, StationDto, SubmoduleDto, TaintedDto, TopologyDto, TrainDto,
 };
 use mu_console_protocol::{
     GateOutcome, PrState, RepoId, RepoStatus, RollbackReason, Selection, Slot, StageState,
@@ -315,28 +315,71 @@ fn states(passed: usize, current: StageState) -> Vec<StageState> {
         .collect()
 }
 
+fn stage_nodes_for(
+    stage: usize,
+    current: StageState,
+    primary: Option<&str>,
+) -> Vec<Option<String>> {
+    let passed = stage.min(STATIONS.len());
+    let alt = match primary {
+        Some("node-a") => "worker-riscv64",
+        _ => "node-a",
+    };
+    (0..STATIONS.len())
+        .map(|i| {
+            if i < passed {
+                Some(if i % 2 == 0 {
+                    primary.unwrap_or("node-a").to_string()
+                } else {
+                    alt.to_string()
+                })
+            } else if i == passed && current != StageState::Pending {
+                primary.map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn train(job_id: u64, r: &str, stage: usize, current: StageState, node: Option<&str>) -> TrainDto {
     TrainDto {
         job_id,
         ref_name: r.into(),
-        commit_sha: String::new(),
+        commit_sha: format!("{job_id:07x}"),
         stage: STATIONS[stage].0.into(),
         stage_states: states(stage, current),
+        stage_nodes: stage_nodes_for(stage, current, node),
         node_id: node.map(Into::into),
+        queued_at_ms: FIXTURE_EPOCH_MS + job_id * 1_000,
+        pr_number: None,
     }
 }
 
-fn branch(r: &str, fork: usize, pr: PrState, job: Option<u64>) -> BranchDto {
+fn branch(
+    r: &str,
+    fork: usize,
+    pr: PrState,
+    pr_number: Option<u32>,
+    job: Option<u64>,
+    live: bool,
+    push_count: u32,
+) -> BranchDto {
     BranchDto {
         ref_name: r.into(),
         base_ref: "main".into(),
         fork_stage: STATIONS[fork].0.into(),
         pr_state: pr,
+        pr_number,
+        head_sha: job.map_or_else(String::new, |j| format!("{j:07x}")),
         last_job: job,
+        live,
+        push_count,
+        updated_at_ms: FIXTURE_EPOCH_MS + job.unwrap_or(0) * 1_000,
     }
 }
 
-/// Superproject Trainway: main + two sidings, trains on both nodes.
+/// Superproject Trainway: main + active sidings + retained merged PR history across nodes.
 fn topology(repo: &str, head_sha: &str) -> TopologyDto {
     TopologyDto {
         owner: OWNER.into(),
@@ -351,10 +394,26 @@ fn topology(repo: &str, head_sha: &str) -> TopologyDto {
             })
             .collect(),
         branches: vec![
-            branch("feat/a", 0, PrState::Open, Some(1_234)),
-            branch("feat/b", 1, PrState::None, Some(1_233)),
+            branch("feat/a", 0, PrState::Open, Some(44), Some(1_234), true, 3),
+            branch("feat/b", 1, PrState::None, None, Some(1_233), true, 2),
+            branch(
+                "feat/prev-merged",
+                0,
+                PrState::Merged,
+                Some(41),
+                Some(1_230),
+                false,
+                4,
+            ),
         ],
         trains: vec![
+            train(
+                1_230,
+                "feat/prev-merged",
+                7,
+                StageState::Passed,
+                Some("worker-riscv64"),
+            ),
             train(1_231, "main", 5, StageState::Running, Some("node-a")),
             train(
                 1_233,
@@ -364,6 +423,56 @@ fn topology(repo: &str, head_sha: &str) -> TopologyDto {
                 Some("worker-riscv64"),
             ),
             train(1_234, "feat/a", 3, StageState::Running, Some("node-a")),
+        ],
+        push_history: vec![
+            PushRunDto {
+                job_id: 1_229,
+                ref_name: "main".into(),
+                commit_sha: "0001229".into(),
+                status: StageState::Passed,
+                pr_number: None,
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_229_000,
+            },
+            PushRunDto {
+                job_id: 1_230,
+                ref_name: "feat/prev-merged".into(),
+                commit_sha: "0001230".into(),
+                status: StageState::Passed,
+                pr_number: Some(41),
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_230_000,
+            },
+            PushRunDto {
+                job_id: 1_231,
+                ref_name: "main".into(),
+                commit_sha: "0001231".into(),
+                status: StageState::Running,
+                pr_number: None,
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_231_000,
+            },
+            PushRunDto {
+                job_id: 1_232,
+                ref_name: "feat/a".into(),
+                commit_sha: "0001232".into(),
+                status: StageState::Passed,
+                pr_number: Some(44),
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_232_000,
+            },
+            PushRunDto {
+                job_id: 1_233,
+                ref_name: "feat/b".into(),
+                commit_sha: "0001233".into(),
+                status: StageState::Running,
+                pr_number: None,
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_233_000,
+            },
+            PushRunDto {
+                job_id: 1_234,
+                ref_name: "feat/a".into(),
+                commit_sha: "0001234".into(),
+                status: StageState::Running,
+                pr_number: Some(44),
+                queued_at_ms: FIXTURE_EPOCH_MS + 1_234_000,
+            },
         ],
         fabric_rev: 480,
     }
