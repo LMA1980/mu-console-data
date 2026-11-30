@@ -1443,6 +1443,10 @@ impl Engine {
         if refresh.ci {
             self.asked_job_details.clear();
             self.fallback_job_logs.clear();
+            self.push_unique_fetch(FetchKind::ClusterNodes, fx);
+            if let Some(topo_repo) = self.store.topology_repo() {
+                self.push_unique_fetch(FetchKind::Topology(topo_repo), fx);
+            }
             self.push_unique_fetch(FetchKind::CiQueue, fx);
             if let Some(job_id) = self
                 .selected_job_id

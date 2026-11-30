@@ -5257,15 +5257,285 @@ fn trainway_hydrates_per_stage_nodes_preserves_sse_nodes_and_scrubs_on_policy_dr
         ]
     );
 
-    // Dropping ci:unredacted.read immediately scrubs cached Trainway node IDs.
+    // Dropping ci:unredacted.read clears cached Trainway topology so WASM32 re-fetches
+    // authoritative server-redacted node IDs (WASM32 lacks MU_REDACT_HOSTNAMES).
     sess.active_policies.retain(|p| p != "ci:unredacted.read");
     store.apply(crate::store::Input::AuthSession(sess), 30);
-    let scrubbed = store.view().topology.expect("scrubbed topology");
+    assert!(store.view().topology.is_none());
+    assert!(store.take_unredacted_refresh().ci);
+}
+
+#[test]
+fn unredacted_elevation_and_expiry_clear_nodes_topology_and_refetch_both() {
+    use mu_console_protocol::dto::AuthSessionDto;
+    use mu_console_protocol::{RoleActivationDto, RoleLeaseView, RoleSpecDto, StepUpRequirement};
+
+    let mut eng = Engine::new(941);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+
+    let baseline_role = RoleSpecDto {
+        id: "operator".into(),
+        display_name: Some("Operator".into()),
+        description: "Baseline".into(),
+        activation: RoleActivationDto::pinned_baseline(),
+        step_up: StepUpRequirement::None,
+    };
+    let super_role = RoleSpecDto {
+        id: "super-operator".into(),
+        display_name: Some("Super Operator".into()),
+        description: "Timed Super Operator".into(),
+        activation: RoleActivationDto::timed(10, 10),
+        step_up: StepUpRequirement::Passkey,
+    };
+
+    let baseline_session: AuthSessionDto =
+        serde_json::from_str(OPERATOR_SESSION_JSON).expect("baseline session");
+    eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&baseline_session).unwrap()),
+        10,
+    );
+    eng.on_fetch(&FetchKind::Repos, Ok(REPOS.into()), 11);
+    let topo_repo = eng.store().topology_repo().expect("selected topology repo");
+
+    let redacted_nodes = r#"[{
+        "node_id": "node-a",
+        "is_online": true,
+        "arch": "x86_64",
+        "active_slots": 1,
+        "max_slots": 1,
+        "cpu_load_pct": 15.0,
+        "ram_used_mb": 1024,
+        "ram_total_mb": 16384,
+        "btrfs_enabled": true,
+        "exclusive_locked": false,
+        "last_seen_secs_ago": 1,
+        "tags": ["x86_64"],
+        "toolchains": ["rust"]
+    }]"#;
+    let redacted_topo = format!(
+        r#"{{
+          "owner": "{}",
+          "repo": "{}",
+          "default_branch": "main",
+          "fabric_rev": 1,
+          "stations": [
+            {{ "id": "fmt-check", "name": "FMT" }},
+            {{ "id": "test-check", "name": "TEST" }}
+          ],
+          "branches": [{{
+            "ref": "feat/example",
+            "base_ref": "main",
+            "fork_stage": "fmt-check",
+            "pr_state": "open",
+            "pr_number": 12,
+            "live": true,
+            "push_count": 1,
+            "updated_at_ms": 100
+          }}],
+          "trains": [{{
+            "job_id": 701,
+            "ref": "feat/example",
+            "commit_sha": "abc701",
+            "stage": "test-check",
+            "node_id": "node-a",
+            "stage_states": [
+              {{ "station": "fmt-check", "state": "passed", "node_id": "node-a" }},
+              {{ "station": "test-check", "state": "running", "node_id": "node-a" }}
+            ]
+          }}],
+          "push_history": []
+        }}"#,
+        topo_repo.owner, topo_repo.repo
+    );
+
+    eng.on_fetch(&FetchKind::ClusterNodes, Ok(redacted_nodes.into()), 12);
+    eng.on_fetch(
+        &FetchKind::Topology(topo_repo.clone()),
+        Ok(redacted_topo.clone()),
+        13,
+    );
+
+    assert_eq!(eng.store().view().nodes.len(), 1);
+    assert!(eng.store().view().nodes.iter().any(|n| n.id == "node-a"));
     assert_eq!(
-        scrubbed.trains[0].stage_nodes,
+        eng.store().view().topology.as_ref().unwrap().trains[0]
+            .node_id
+            .as_deref(),
+        Some("node-a")
+    );
+
+    // 1. Passkey-elevate to grant ci:unredacted.read: stale node-a nodes & topology clear immediately
+    //    and both ClusterNodes + Topology are re-fetched.
+    let mut elev_policies = baseline_session.active_policies.clone();
+    elev_policies.push("ci:unredacted.read".into());
+    let elevated_session = AuthSessionDto {
+        active_roles: vec![baseline_role, super_role],
+        leases: vec![RoleLeaseView {
+            role_id: "super-operator".into(),
+            display_name: Some("Super Operator".into()),
+            activated_at_ms: 20,
+            last_activity_at_ms: 20,
+            hard_ttl_secs: 10,
+            idle_ttl_secs: 10,
+            seconds_remaining: 10,
+            hard_expires_at_ms: 10_020,
+            idle_timer: 10,
+            idle_expires_at_ms: 10_020,
+            ..RoleLeaseView::default()
+        }],
+        active_policies: elev_policies,
+        ..baseline_session.clone()
+    };
+    let elev_fx = eng.on_fetch(
+        &FetchKind::AuthElevateFinish {
+            role_id: "super-operator".into(),
+            assertion_json: "{}".into(),
+        },
+        Ok(serde_json::to_string(&elevated_session).unwrap()),
+        20,
+    );
+    assert!(eng.store().view().nodes.is_empty());
+    assert!(eng.store().view().topology.is_none());
+    assert!(elev_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ClusterNodes,
+            ..
+        }
+    )));
+    assert!(elev_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch { kind: FetchKind::Topology(r), .. } if *r == topo_repo
+    )));
+
+    let unredacted_nodes = redacted_nodes.replace("node-a", "host-alpha");
+    let unredacted_topo = redacted_topo.replace("node-a", "host-alpha");
+    eng.on_fetch(&FetchKind::ClusterNodes, Ok(unredacted_nodes.clone()), 21);
+    eng.on_fetch(
+        &FetchKind::Topology(topo_repo.clone()),
+        Ok(unredacted_topo),
+        22,
+    );
+
+    let view_after_elev = eng.store().view();
+    assert_eq!(view_after_elev.nodes.len(), 1);
+    assert!(view_after_elev.nodes.iter().any(|n| n.id == "host-alpha"));
+    assert!(!view_after_elev.nodes.iter().any(|n| n.id == "node-a"));
+    let topo_after_elev = view_after_elev
+        .topology
+        .as_ref()
+        .expect("unredacted topology");
+    assert_eq!(
+        topo_after_elev.trains[0].node_id.as_deref(),
+        Some("host-alpha")
+    );
+    assert_eq!(
+        topo_after_elev.trains[0].stage_nodes,
         vec![
-            Some("node-a".to_string()),
-            Some("worker-riscv64".to_string())
+            Some("host-alpha".to_string()),
+            Some("host-alpha".to_string())
         ]
     );
+
+    // 2. Timed lease expiry clears host-alpha caches and re-fetches both endpoints.
+    let exp_fx = eng.tick(10_020);
+    assert!(eng.store().view().nodes.is_empty());
+    assert!(eng.store().view().topology.is_none());
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ClusterNodes,
+            ..
+        }
+    )));
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch { kind: FetchKind::Topology(r), .. } if *r == topo_repo
+    )));
+
+    eng.on_fetch(&FetchKind::ClusterNodes, Ok(redacted_nodes.into()), 10_025);
+    eng.on_fetch(&FetchKind::Topology(topo_repo), Ok(redacted_topo), 10_026);
+
+    let view_after_exp = eng.store().view();
+    assert_eq!(view_after_exp.nodes.len(), 1);
+    assert!(view_after_exp.nodes.iter().any(|n| n.id == "node-a"));
+    assert!(!view_after_exp.nodes.iter().any(|n| n.id == "host-alpha"));
+    assert_eq!(
+        view_after_exp.topology.as_ref().unwrap().trains[0]
+            .node_id
+            .as_deref(),
+        Some("node-a")
+    );
+}
+
+#[test]
+fn system_unredacted_read_clears_stale_nodes_topology_and_live_smartscape_hosts() {
+    use mu_console_protocol::dto::{AuthSessionDto, ClusterNodeDto};
+
+    let mut store = crate::store::Store::new(DataSource::Live);
+    let mut sess: AuthSessionDto =
+        serde_json::from_str(OPERATOR_SESSION_JSON).expect("baseline session");
+    store.apply(crate::store::Input::AuthSession(sess.clone()), 10);
+    store.apply(
+        crate::store::Input::ClusterNodes(vec![ClusterNodeDto {
+            node_id: "node-a".into(),
+            is_online: true,
+            arch: "x86_64".into(),
+            active_slots: 0,
+            max_slots: 1,
+            cpu_load_pct: 5.0,
+            ram_used_mb: 512,
+            ram_total_mb: 8192,
+            btrfs_enabled: true,
+            exclusive_locked: false,
+            last_seen_secs_ago: 1,
+            tags: vec![],
+            toolchains: vec![],
+        }]),
+        11,
+    );
+    assert!(store.view().nodes.iter().any(|n| n.id == "node-a"));
+
+    // Granting system:unredacted.read clears cached node-a and requests ci refresh.
+    sess.active_policies.push("system:unredacted.read".into());
+    store.apply(crate::store::Input::AuthSession(sess.clone()), 20);
+    assert!(store.view().nodes.is_empty());
+    assert!(store.take_unredacted_refresh().ci);
+
+    // Incoming unredacted ClusterNodes replaces snapshot cleanly without leaving node-a behind.
+    store.apply(
+        crate::store::Input::ClusterNodes(vec![ClusterNodeDto {
+            node_id: "host-alpha".into(),
+            is_online: true,
+            arch: "x86_64".into(),
+            active_slots: 1,
+            max_slots: 1,
+            cpu_load_pct: 12.0,
+            ram_used_mb: 1024,
+            ram_total_mb: 8192,
+            btrfs_enabled: true,
+            exclusive_locked: false,
+            last_seen_secs_ago: 1,
+            tags: vec![],
+            toolchains: vec![],
+        }]),
+        21,
+    );
+    assert_eq!(store.view().nodes.len(), 1);
+    assert!(store.view().nodes.iter().any(|n| n.id == "host-alpha"));
+    assert!(!store.view().nodes.iter().any(|n| n.id == "node-a"));
+    assert!(!store
+        .view()
+        .observe
+        .smartscape_nodes
+        .iter()
+        .any(|n| n.id == "host:node-a" || n.id == "proc:action-runner@node-a"));
+
+    // Dropping system:unredacted.read clears host-alpha and flags ci refresh.
+    sess.active_policies
+        .retain(|p| p != "system:unredacted.read");
+    store.apply(crate::store::Input::AuthSession(sess), 30);
+    assert!(store.view().nodes.is_empty());
+    assert!(store.take_unredacted_refresh().ci);
 }

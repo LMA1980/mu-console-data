@@ -1318,28 +1318,16 @@ impl Store {
             for j in &mut self.ci_jobs {
                 invalidated |= clear_vec_if(&mut j.raw_log_lines);
             }
-            if !next_set.contains(POLICY_CI_UNREDACTED_READ) {
-                for topo in self.topologies.values_mut() {
-                    let mut topo_scrubbed = false;
-                    for tr in &mut topo.t.trains {
-                        if let Some(node) = tr.node_id.take() {
-                            let clean = sanitize_public_log(&node);
-                            topo_scrubbed |= clean != node;
-                            tr.node_id = Some(clean);
-                        }
-                        for slot in &mut tr.stage_nodes {
-                            if let Some(node) = slot.take() {
-                                let clean = sanitize_public_log(&node);
-                                topo_scrubbed |= clean != node;
-                                *slot = Some(clean);
-                            }
-                        }
-                    }
-                    if topo_scrubbed {
-                        topo.t.fabric_rev += 1;
-                        invalidated = true;
-                    }
-                }
+            // Clear cached nodes and topologies on both elevation and expiry/lock:
+            // WASM32 lacks MU_REDACT_HOSTNAMES, so authoritative node IDs must be re-fetched.
+            invalidated |= clear_map_if(&mut self.nodes);
+            invalidated |= clear_map_if(&mut self.topologies);
+            if self.source == DataSource::Live {
+                let before_smartscape = self.observe.smartscape_nodes.len();
+                self.observe.smartscape_nodes.retain(|sn| {
+                    !sn.id.starts_with("host:") && !sn.id.starts_with("proc:action-runner@")
+                });
+                invalidated |= self.observe.smartscape_nodes.len() != before_smartscape;
             }
             self.pending_unredacted_refresh.ci = true;
         }
@@ -2727,8 +2715,14 @@ impl Store {
             Input::ClusterNodes(list) => {
                 self.loaded = true;
                 self.ensure_aux_defaults();
+                let mut live_hosts = BTreeSet::new();
+                if self.source == DataSource::Live {
+                    self.nodes.clear();
+                }
                 for n in list {
-                    let clean_id = sanitize_public_log(&n.node_id);
+                    let clean_id =
+                        format_log_for_auth(&n.node_id, &self.auth, POLICY_CI_UNREDACTED_READ);
+                    live_hosts.insert(clean_id.clone());
                     let cpu_load_bp = n.cpu_load_bp();
                     let arch = if n.arch.is_empty() {
                         if clean_id.contains("riscv64") {
@@ -2845,6 +2839,17 @@ impl Store {
                             p95_ms: 2,
                         });
                     }
+                }
+                if self.source == DataSource::Live {
+                    self.observe.smartscape_nodes.retain(|sn| {
+                        if let Some(host) = sn.id.strip_prefix("host:") {
+                            live_hosts.contains(host)
+                        } else if let Some(host) = sn.id.strip_prefix("proc:action-runner@") {
+                            live_hosts.contains(host)
+                        } else {
+                            true
+                        }
+                    });
                 }
                 if !self
                     .observe
