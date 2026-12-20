@@ -22,6 +22,7 @@ use crate::backoff::Backoff;
 use crate::coalesce::Coalescer;
 use crate::log_cache::{CachedObsLog, OBS_LOG_PAGE_SIZE, OBS_LOG_WINDOW_CAPACITY};
 use crate::offline::{OfflinePolicy, OfflineSnapshot};
+use crate::prefetch::PrefetchQueue;
 use crate::scenario::{Scenario, ScenarioPlayer};
 use crate::sse::SseParser;
 use crate::store::{auth_can_access_area, auth_has_policy, Input, Store, UnredactedRefreshMask};
@@ -157,6 +158,7 @@ pub struct Engine {
     obs_log_query_gen: u64,
     active_obs_filter: ObsLogFilter,
     last_auth_login: Option<String>,
+    prefetch: PrefetchQueue,
 }
 
 impl Engine {
@@ -191,6 +193,7 @@ impl Engine {
             obs_log_query_gen: 0,
             active_obs_filter: ObsLogFilter::default(),
             last_auth_login: None,
+            prefetch: PrefetchQueue::default(),
         }
     }
 
@@ -337,6 +340,12 @@ impl Engine {
                 }
             }
             UiCommand::SelectSubView(subview) => {
+                if !self.prefetch.is_empty() {
+                    let cancelled = self.prefetch.cancel(None);
+                    self.store
+                        .apply(Input::PrefetchStatus(Some(cancelled.clone())), now_ms);
+                    fx.push(Effect::Post(DataEvent::PrefetchStatus(cancelled)));
+                }
                 self.active_subview = Some(subview);
                 if self.active_obs_filter.query.is_some()
                     || (self.active_obs_filter.is_empty() && self.store.is_active_log_query())
@@ -892,6 +901,26 @@ impl Engine {
                         self.fetch(FetchKind::ObsLogs, &mut fx);
                     }
                 }
+            }
+            UiCommand::PrefetchView { route, priority } => {
+                let status = self
+                    .prefetch
+                    .enqueue(&route, priority, self.store.auth(), now_ms);
+                self.store
+                    .apply(Input::PrefetchStatus(Some(status.clone())), now_ms);
+                fx.push(Effect::Post(DataEvent::PrefetchStatus(status)));
+            }
+            UiCommand::CancelPrefetch { route_key } => {
+                let status = self.prefetch.cancel(route_key.as_deref());
+                self.store
+                    .apply(Input::PrefetchStatus(Some(status.clone())), now_ms);
+                fx.push(Effect::Post(DataEvent::PrefetchStatus(status)));
+            }
+            UiCommand::SetAccessibilityPrefs(prefs) => {
+                let clamped = prefs.clamped();
+                self.out.set_reduced_motion(clamped.reduced_motion);
+                self.store.apply(Input::AccessibilityPrefs(clamped), now_ms);
+                self.flush_view_if_ready(now_ms, &mut fx);
             }
         }
         fx
@@ -2486,6 +2515,9 @@ impl Engine {
             }
         }
         self.store.tick(now_ms);
+        if self.prefetch.scrub_for_auth(self.store.auth()) > 0 {
+            self.store.apply(Input::PrefetchStatus(None), now_ms);
+        }
         if self.store.take_force_snapshot() {
             self.out.force_snapshot();
         }

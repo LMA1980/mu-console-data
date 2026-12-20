@@ -14,11 +14,13 @@ use mu_console_protocol::{diff, AuthState, DataEvent, Delta, DialogModel, ViewMo
 
 /// Minimum spacing of view emissions (10 Hz).
 pub const MIN_INTERVAL_MS: u64 = 100;
+/// Minimum spacing of view emissions under `prefers-reduced-motion` (2 Hz).
+pub const REDUCED_MOTION_INTERVAL_MS: u64 = 500;
 /// Heartbeat period while hidden.
 pub const HEARTBEAT_MS: u64 = 15_000;
 
 /// Rate limiter and diff source for UI updates.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Coalescer {
     sent: Option<ViewModel>,
     last_emit_ms: Option<u64>,
@@ -26,6 +28,21 @@ pub struct Coalescer {
     heartbeat_seq: u32,
     hidden: bool,
     force_snapshot: bool,
+    min_interval_ms: u64,
+}
+
+impl Default for Coalescer {
+    fn default() -> Self {
+        Self {
+            sent: None,
+            last_emit_ms: None,
+            last_heartbeat_ms: 0,
+            heartbeat_seq: 0,
+            hidden: false,
+            force_snapshot: false,
+            min_interval_ms: MIN_INTERVAL_MS,
+        }
+    }
 }
 
 impl Coalescer {
@@ -61,13 +78,28 @@ impl Coalescer {
         self.force_snapshot = true;
     }
 
+    /// Toggle reduced-motion coalescing cadence (`500 ms` / `2 Hz` vs `100 ms` / `10 Hz`).
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.min_interval_ms = if reduced {
+            REDUCED_MOTION_INTERVAL_MS
+        } else {
+            MIN_INTERVAL_MS
+        };
+    }
+
+    /// Effective minimum emission interval in milliseconds (`>= 100 ms`).
+    #[must_use]
+    pub const fn min_interval_ms(&self) -> u64 {
+        self.min_interval_ms
+    }
+
     /// Whether a view emission is allowed at `now_ms`.
     #[must_use]
     pub fn ready(&self, now_ms: u64) -> bool {
         !self.hidden
             && self
                 .last_emit_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_INTERVAL_MS)
+                .is_none_or(|t| now_ms.saturating_sub(t) >= self.min_interval_ms)
     }
 
     /// Whether the next view emission must be a snapshot.
@@ -257,5 +289,17 @@ mod tests {
         }
         assert_eq!(Some(&mirror), c.sent());
         assert_eq!(c.poll_auth_only(250, &next_auth, &None), None);
+    }
+
+    #[test]
+    fn reduced_motion_throttles_coalescer_to_two_hz() {
+        let mut c = Coalescer::new();
+        assert_eq!(c.min_interval_ms(), MIN_INTERVAL_MS);
+        assert!(c.poll(0, true, || vm(1)).is_some());
+        c.set_reduced_motion(true);
+        assert_eq!(c.min_interval_ms(), REDUCED_MOTION_INTERVAL_MS);
+        assert!(c.poll(100, true, || vm(2)).is_none());
+        assert!(c.poll(499, true, || vm(2)).is_none());
+        assert!(c.poll(500, true, || vm(2)).is_some());
     }
 }
