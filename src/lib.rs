@@ -26,6 +26,7 @@ pub mod engine;
 pub mod idb;
 pub mod log_cache;
 pub mod offline;
+pub mod prefetch;
 pub mod scenario;
 pub mod sse;
 pub mod store;

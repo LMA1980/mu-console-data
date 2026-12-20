@@ -21,20 +21,22 @@ use mu_console_protocol::dto::{
     TopologyDto, TraceDto, UserPreferencesDto, UserProfileDto, Visibility,
 };
 use mu_console_protocol::{
-    format_ansi_log_lines, format_job_id, format_log_for_auth, sanitize_public_log, Area,
-    AreaBadges, AuthState, AuthStatus, Branch, CanaryBundle, CanaryBundleState, CasHealth, CdLease,
-    CdScore, CiJobStage, CiJobSummary, ConsoleSkin, CrtFont, DataSource, DataStoreHealth,
-    DeploymentGate, DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
-    HardwareMetricSeries, InviteCreatedOnceDialogModel, LogSeverity, ModelRunnerView,
-    ObsLogWindowMeta, ObserveView, OtelLogEntry, PackageEcosystem, ParentRef,
-    PasskeyEnrollmentGateModel, PrState, ProblemCategory, PurePathTrace, PushRunSummary,
-    RegistryPackage, RegistryView, RepoId, RepoScore, RepoStatus, RepoTopology, RoleActivationDto,
-    RoleBadgeView, RoleLeaseView, RollbackReason, SandboxProfileSummary, Selection,
-    SessionRoleDescriptor, SidingPhase, SloProblem, Slot, SmartscapeEdge, SmartscapeLayer,
-    SmartscapeNode, StageState, Station, SubmoduleRef, TestState, TraceSpan, Train, ViewModel,
-    DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS, DEFAULT_MAX_JOB_LOG_LINES, POLICY_AB_UNREDACTED_READ,
-    POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ, POLICY_MR_UNREDACTED_READ,
-    POLICY_OBS_UNREDACTED_READ, POLICY_REG_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
+    format_ansi_log_lines, format_job_id, format_log_for_auth, sanitize_public_log,
+    AccessibilityPrefs, Area, AreaBadges, AuthState, AuthStatus, Branch, CadDfmScorecard,
+    CanaryBundle, CanaryBundleState, CasHealth, CdLease, CdScore, CiJobStage, CiJobSummary,
+    ConformalStageInterval, ConsoleSkin, CrtFont, DataSource, DataStoreHealth, DeploymentGate,
+    DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
+    HardwareMetricSeries, InviteCreatedOnceDialogModel, LogSeverity, MediaProvenanceBadge,
+    ModelRunnerView, ObsLogWindowMeta, ObserveView, OtelLogEntry, PackageEcosystem, ParentRef,
+    PasskeyEnrollmentGateModel, PrState, PrefetchStatus, ProblemCategory, PurePathTrace,
+    PushRunSummary, QoeScorecard, RegistryPackage, RegistryView, RepoId, RepoScore, RepoStatus,
+    RepoTopology, RoleActivationDto, RoleBadgeView, RoleLeaseView, RollbackReason,
+    SandboxProfileSummary, Selection, SessionRoleDescriptor, SidingPhase, SloProblem, Slot,
+    SmartscapeEdge, SmartscapeLayer, SmartscapeNode, StageState, Station, SubmoduleRef, TestState,
+    TraceSpan, Train, ViewModel, DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS, DEFAULT_MAX_JOB_LOG_LINES,
+    POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ,
+    POLICY_MR_UNREDACTED_READ, POLICY_OBS_UNREDACTED_READ, POLICY_REG_UNREDACTED_READ,
+    POLICY_SYSTEM_UNREDACTED_READ,
 };
 
 use crate::api::ObsLogsPageDto;
@@ -179,6 +181,18 @@ pub enum Input {
         saved_epoch_ms: u64,
         view: ViewModel,
     },
+    /// M12 persisted accessibility pacing, reduced-motion, and live-region prefs.
+    AccessibilityPrefs(AccessibilityPrefs),
+    /// M12 bounded speculative prefetch status update.
+    PrefetchStatus(Option<PrefetchStatus>),
+    /// M12 multimodal QoE scorecards.
+    QoeScorecards(Vec<QoeScorecard>),
+    /// M12 Parametric CAD DFM scorecards.
+    CadDfmScorecards(Vec<CadDfmScorecard>),
+    /// M12 cryptographic media provenance badges.
+    ProvenanceBadges(Vec<MediaProvenanceBadge>),
+    /// M12 split-conformal CI stage-duration prediction intervals.
+    ConformalIntervals(Vec<ConformalStageInterval>),
 }
 
 #[derive(Debug, Clone)]
@@ -259,6 +273,12 @@ pub struct Store {
     cd_runs: Vec<CdRunDto>,
     model_runner: ModelRunnerView,
     platform: PlatformSnapshotDto,
+    qoe_scorecards: Vec<QoeScorecard>,
+    cad_dfm_scorecards: Vec<CadDfmScorecard>,
+    provenance_badges: Vec<MediaProvenanceBadge>,
+    conformal_intervals: Vec<ConformalStageInterval>,
+    accessibility: AccessibilityPrefs,
+    prefetch_status: Option<PrefetchStatus>,
     non_timed_policies: BTreeSet<String>,
     non_timed_policies_known: bool,
     timed_added_policies: BTreeMap<String, BTreeSet<String>>,
@@ -1802,6 +1822,11 @@ impl Store {
                 || !self.cd_runs.is_empty()
                 || self.model_runner != ModelRunnerView::default()
                 || self.platform != PlatformSnapshotDto::default()
+                || !self.qoe_scorecards.is_empty()
+                || !self.cad_dfm_scorecards.is_empty()
+                || !self.provenance_badges.is_empty()
+                || !self.conformal_intervals.is_empty()
+                || self.prefetch_status.is_some()
                 || self.offline.is_some();
             self.repos.clear();
             self.topologies.clear();
@@ -1831,6 +1856,11 @@ impl Store {
             self.cd_runs.clear();
             self.model_runner = ModelRunnerView::default();
             self.platform = PlatformSnapshotDto::default();
+            self.qoe_scorecards.clear();
+            self.cad_dfm_scorecards.clear();
+            self.provenance_badges.clear();
+            self.conformal_intervals.clear();
+            self.prefetch_status = None;
             self.offline = None;
             self.lease_timer_dirty = false;
             return had_data;
@@ -4009,6 +4039,49 @@ impl Store {
                 } else {
                     false
                 }
+            }
+            Input::AccessibilityPrefs(prefs) => {
+                let clamped = prefs.clamped();
+                let changed = self.accessibility != clamped;
+                self.accessibility = clamped;
+                changed
+            }
+            Input::PrefetchStatus(status) => {
+                let changed = self.prefetch_status != status;
+                self.prefetch_status = status;
+                changed
+            }
+            Input::QoeScorecards(cards) => {
+                if !self.can_emit_operational_data() {
+                    return false;
+                }
+                let changed = self.qoe_scorecards != cards;
+                self.qoe_scorecards = cards;
+                changed
+            }
+            Input::CadDfmScorecards(cards) => {
+                if !self.can_emit_operational_data() {
+                    return false;
+                }
+                let changed = self.cad_dfm_scorecards != cards;
+                self.cad_dfm_scorecards = cards;
+                changed
+            }
+            Input::ProvenanceBadges(badges) => {
+                if !self.can_emit_operational_data() {
+                    return false;
+                }
+                let changed = self.provenance_badges != badges;
+                self.provenance_badges = badges;
+                changed
+            }
+            Input::ConformalIntervals(intervals) => {
+                if !self.can_emit_operational_data() {
+                    return false;
+                }
+                let changed = self.conformal_intervals != intervals;
+                self.conformal_intervals = intervals;
+                changed
             }
             Input::UpdateProfileOptimistic {
                 display_name,
@@ -6340,6 +6413,7 @@ impl Store {
                 max_active_roles_header_chars: self.effective_header_chars(),
                 user_profile,
                 active_dialog,
+                accessibility: self.accessibility.clone(),
                 ..ViewModel::default()
             };
         }
@@ -6437,6 +6511,12 @@ impl Store {
             cd_runs: self.cd_runs.clone(),
             model_runner: self.model_runner.clone(),
             platform: self.platform.clone(),
+            qoe_scorecards: self.qoe_scorecards.clone(),
+            cad_dfm_scorecards: self.cad_dfm_scorecards.clone(),
+            provenance_badges: self.provenance_badges.clone(),
+            conformal_intervals: self.conformal_intervals.clone(),
+            accessibility: self.accessibility.clone(),
+            prefetch_status: self.prefetch_status.clone(),
         }
     }
 }
