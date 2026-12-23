@@ -84,7 +84,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mu-console-data"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "js-sys",
  "mu-console-protocol",
@@ -98,8 +98,8 @@ dependencies = [
 
 [[package]]
 name = "mu-console-protocol"
-version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#9c77591fd2fde2ff981b3837e697baf2838c1697"
+version = "0.1.2"
+source = "git+https://github.com/LMA1980/mu-console-protocol.git?branch=main#cbc961d1886ee93483c0a6c9e884e98dcb8808e4"
 dependencies = [
  "postcard",
  "serde",
