@@ -35,6 +35,8 @@ pub const OFFLINE_AFTER_ATTEMPTS: u32 = 3;
 pub const SELECT_SETTLE_MS: u64 = 350;
 /// Active CI job detail & log tailing poll interval (ms) while a job is running or queued.
 pub const LIVE_ACTIVE_JOB_POLL_MS: u64 = 2_000;
+/// Slow reconciliation poll interval (ms) for CI queue while `StreamId::Ci` SSE is open.
+pub const LIVE_SSE_RECONCILE_POLL_MS: u64 = 30_000;
 /// Minimum interval (ms) between `/api/auth/activity` heartbeats for timed role idle timers.
 pub const ACTIVITY_HEARTBEAT_MS: u64 = 5_000;
 /// Minimum duration (ms) an SSE connection must stay open before its backoff resets.
@@ -150,7 +152,9 @@ pub struct Engine {
     selected_job_id: Option<u64>,
     active_subview: Option<SubView>,
     last_live_poll_ms: u64,
+    last_ci_reconcile_poll_ms: u64,
     last_activity_post_ms: Option<u64>,
+    in_flight_gets: BTreeSet<String>,
     offline_requested: bool,
     selection_gen: u64,
     pending_select: Option<(u64, Selection)>,
@@ -185,7 +189,9 @@ impl Engine {
             selected_job_id: None,
             active_subview: None,
             last_live_poll_ms: 0,
+            last_ci_reconcile_poll_ms: 0,
             last_activity_post_ms: None,
+            in_flight_gets: BTreeSet::new(),
             offline_requested: false,
             selection_gen: 0,
             pending_select: None,
@@ -283,7 +289,7 @@ impl Engine {
                         | SubView::Ci(CiSubView::QueueLogs)
                 );
                 if is_log_subview && filter_q != self.active_obs_filter.query {
-                    self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                    self.bump_obs_log_query_gen();
                     self.active_obs_filter.query.clone_from(&filter_q);
                     let has_filter = !self.active_obs_filter.is_empty();
                     self.store.begin_obs_filtered_query(
@@ -350,7 +356,7 @@ impl Engine {
                 if self.active_obs_filter.query.is_some()
                     || (self.active_obs_filter.is_empty() && self.store.is_active_log_query())
                 {
-                    self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                    self.bump_obs_log_query_gen();
                     self.active_obs_filter.query = None;
                 }
                 let has_filter = !self.active_obs_filter.is_empty();
@@ -373,7 +379,7 @@ impl Engine {
                     let svc_changed = self.active_obs_filter.service != svc;
                     self.active_obs_filter.service = svc.clone();
                     self.active_obs_filter.severity = severity;
-                    self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                    self.bump_obs_log_query_gen();
                     let has_filter = !self.active_obs_filter.is_empty();
                     self.store.begin_obs_filtered_query(
                         self.active_obs_filter.service.clone(),
@@ -848,7 +854,7 @@ impl Engine {
                             self.store.step_search_window_newer(OBS_LOG_PAGE_SIZE);
                             self.flush_view_if_ready(now_ms, &mut fx);
                         } else if !self.active_obs_filter.is_empty() {
-                            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                            self.bump_obs_log_query_gen();
                             self.store.set_obs_loading_newer(true);
                             let gen = self.obs_log_query_gen;
                             self.fetch(
@@ -875,7 +881,7 @@ impl Engine {
             }
             UiCommand::JumpToLatestObsLogs => {
                 if self.mode == Mode::Live && auth_has_policy(self.store.auth(), "obs:logs.read") {
-                    self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+                    self.bump_obs_log_query_gen();
                     let gen = self.obs_log_query_gen;
                     self.store.set_obs_loading_older(false);
                     self.store.set_obs_loading_newer(false);
@@ -994,6 +1000,7 @@ impl Engine {
                 }
             }
             Mode::Live => {
+                self.in_flight_gets.clear();
                 self.fetch(FetchKind::AuthSession, fx);
                 if !self.store.can_emit_operational_data() {
                     return;
@@ -1049,7 +1056,7 @@ impl Engine {
             .map(sanitize_obs_log_search_query)
             .filter(|s| !s.is_empty());
         if self.active_obs_filter.query != next_q {
-            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+            self.bump_obs_log_query_gen();
             self.active_obs_filter.query = next_q;
         }
         if !self.active_obs_filter.is_empty() {
@@ -1303,8 +1310,16 @@ impl Engine {
             (Some(prev), Some(curr)) if prev != curr
         ) || (self.last_auth_login.is_some() && current_login.is_none());
         if self.mode == Mode::Live && (!can_cache_obs || user_switched || unredacted_refresh.obs) {
-            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+            self.bump_obs_log_query_gen();
             fx.push(Effect::ClearObsLogCache);
+        }
+        if !self.store.can_emit_operational_data()
+            || prev_allowed != self.store.can_emit_operational_data()
+            || prev_policies != self.store.auth().active_policies
+            || user_switched
+            || unredacted_refresh.any()
+        {
+            self.in_flight_gets.clear();
         }
         self.last_auth_login = if can_cache_obs { current_login } else { None };
         if !self.store.can_emit_operational_data() {
@@ -1417,7 +1432,7 @@ impl Engine {
         self.update_conn(now_ms, fx);
     }
 
-    fn push_unique_fetch(&self, kind: FetchKind, fx: &mut Vec<Effect>) {
+    fn push_unique_fetch(&mut self, kind: FetchKind, fx: &mut Vec<Effect>) {
         if !fx
             .iter()
             .any(|e| matches!(e, Effect::Fetch { kind: k, .. } if k == &kind))
@@ -1430,8 +1445,9 @@ impl Engine {
         if self.mode != Mode::Live {
             return;
         }
+        self.in_flight_gets.clear();
         if refresh.obs {
-            self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+            self.bump_obs_log_query_gen();
             if !fx.contains(&Effect::ClearObsLogCache) {
                 fx.push(Effect::ClearObsLogCache);
             }
@@ -1542,7 +1558,7 @@ impl Engine {
             None => self.store.apply(Input::ClearSelection, now_ms),
         };
         if changed {
-            self.selection_gen = self.selection_gen.wrapping_add(1);
+            self.bump_selection_gen();
             if self.mode == Mode::Live && self.store.can_emit_operational_data() {
                 self.fetch_selection(fx);
                 if matches!(self.active_subview, Some(SubView::Cd(_))) {
@@ -1564,7 +1580,7 @@ impl Engine {
     fn select(&mut self, sel: Selection, now_ms: u64, fx: &mut Vec<Effect>) {
         self.pending_select = None;
         if self.store.apply(Input::Select(sel.clone()), now_ms) {
-            self.selection_gen = self.selection_gen.wrapping_add(1);
+            self.bump_selection_gen();
         }
         if self.mode == Mode::Live {
             self.fetch_selection(fx);
@@ -1592,11 +1608,18 @@ impl Engine {
         self.fetch(FetchKind::Deployments(sel.repo), fx);
     }
 
-    fn fetch(&self, kind: FetchKind, fx: &mut Vec<Effect>) {
-        if !self.can_fetch(&kind) {
-            return;
-        }
-        let path = match &kind {
+    fn bump_selection_gen(&mut self) {
+        self.selection_gen = self.selection_gen.wrapping_add(1);
+        self.in_flight_gets.retain(|u| !is_selection_scoped_url(u));
+    }
+
+    fn bump_obs_log_query_gen(&mut self) {
+        self.obs_log_query_gen = self.obs_log_query_gen.wrapping_add(1);
+        self.in_flight_gets.retain(|u| !u.contains(paths::OBS_LOGS));
+    }
+
+    fn fetch_url(&self, kind: &FetchKind) -> String {
+        let path = match kind {
             FetchKind::Repos => paths::REPOS.to_owned(),
             FetchKind::ClusterNodes => paths::CLUSTER_NODES.to_owned(),
             FetchKind::CiQueue => paths::CI_QUEUE.to_owned(),
@@ -1704,13 +1727,38 @@ impl Engine {
             }
             FetchKind::JobLog(job_id) => paths::job_log_id(&self.store.resolve_job_id_str(*job_id)),
         };
-        fx.push(Effect::Fetch {
-            kind,
-            url: self.config.url(&path),
-        });
+        self.config.url(&path)
     }
 
-    fn fetch_obs_job_log(&self, job_id: u64, fx: &mut Vec<Effect>) {
+    fn remove_in_flight_get(&mut self, kind: &FetchKind) {
+        if !is_get_fetch(kind) {
+            return;
+        }
+        let url = self.fetch_url(kind);
+        self.in_flight_gets.remove(&url);
+        if let FetchKind::JobLog(job_id) = kind {
+            let obs_path = paths::job_obs_log_id(&self.store.resolve_job_id_str(*job_id));
+            self.in_flight_gets.remove(&self.config.url(&obs_path));
+        }
+    }
+
+    fn invalidate_and_fetch(&mut self, kind: FetchKind, fx: &mut Vec<Effect>) {
+        self.remove_in_flight_get(&kind);
+        self.fetch(kind, fx);
+    }
+
+    fn fetch(&mut self, kind: FetchKind, fx: &mut Vec<Effect>) {
+        if !self.can_fetch(&kind) {
+            return;
+        }
+        let url = self.fetch_url(&kind);
+        if is_get_fetch(&kind) && !self.in_flight_gets.insert(url.clone()) {
+            return;
+        }
+        fx.push(Effect::Fetch { kind, url });
+    }
+
+    fn fetch_obs_job_log(&mut self, job_id: u64, fx: &mut Vec<Effect>) {
         if !self.store.can_emit_operational_data()
             || !auth_has_policy(self.store.auth(), "obs:logs.read")
         {
@@ -1718,13 +1766,17 @@ impl Engine {
         }
         let jid = self.store.resolve_job_id_str(job_id);
         let path = paths::job_obs_log_id(&jid);
+        let url = self.config.url(&path);
+        if !self.in_flight_gets.insert(url.clone()) {
+            return;
+        }
         fx.push(Effect::Fetch {
             kind: FetchKind::JobLog(job_id),
-            url: self.config.url(&path),
+            url,
         });
     }
 
-    fn fetch_active_job_log(&self, job_id: u64, fx: &mut Vec<Effect>) {
+    fn fetch_active_job_log(&mut self, job_id: u64, fx: &mut Vec<Effect>) {
         if auth_has_policy(self.store.auth(), "ci:jobs.logs.read") {
             self.fetch(FetchKind::JobLog(job_id), fx);
         } else if auth_has_policy(self.store.auth(), "obs:logs.read") {
@@ -1879,6 +1931,7 @@ impl Engine {
         if is_stale_obs_query {
             return fx;
         }
+        self.remove_in_flight_get(kind);
         let body = match result {
             Ok(b) => b,
             Err(e) => {
@@ -1889,7 +1942,7 @@ impl Engine {
                     }
                     _ => {}
                 }
-                // Non-fatal 404/502/503 on optional auxiliary daemon probes.
+                // Non-fatal 404/502/503/504 on optional auxiliary daemon probes.
                 // `FetchKind::AuthSession` is excluded so cold-boot auth probe failures
                 // always surface `DataEvent::Error` instead of leaving the UI stuck.
                 let is_optional_probe = matches!(
@@ -1945,7 +1998,7 @@ impl Engine {
                 }
                 let is_auth_gated_log =
                     matches!(kind, FetchKind::JobLog(_)) && matches!(e.status, 401 | 403);
-                if !((is_optional_probe && matches!(e.status, 404 | 502 | 503))
+                if !((is_optional_probe && matches!(e.status, 404 | 502 | 503 | 504))
                     || is_auth_gated_log)
                 {
                     if is_session_role_mutation(kind) {
@@ -2053,30 +2106,30 @@ impl Engine {
             FetchKind::AllDeployments => self.fetch_active_app_gate(&mut fx),
             FetchKind::Deployments(repo) => self.fetch_latest_gate(repo, &mut fx),
             FetchKind::AbRollback { .. } => {
-                self.fetch(FetchKind::AllDeployments, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AllDeployments, &mut fx);
                 if let Some(sel) = self.store.selection().cloned() {
-                    self.fetch(FetchKind::Deployments(sel.repo), &mut fx);
+                    self.invalidate_and_fetch(FetchKind::Deployments(sel.repo), &mut fx);
                 }
-                self.fetch(FetchKind::Leases, &mut fx);
-                self.fetch(FetchKind::RegCanaries, &mut fx);
+                self.invalidate_and_fetch(FetchKind::Leases, &mut fx);
+                self.invalidate_and_fetch(FetchKind::RegCanaries, &mut fx);
             }
             FetchKind::SetSubsystemMaintenance { .. } => {
-                self.fetch(FetchKind::ObsSubsystemStatus, &mut fx);
+                self.invalidate_and_fetch(FetchKind::ObsSubsystemStatus, &mut fx);
             }
             FetchKind::AuthPasskeyRegisterFinish { .. } | FetchKind::AuthPasskeyDelete { .. } => {
-                self.fetch(FetchKind::AuthSession, &mut fx);
-                self.fetch(FetchKind::AuthPasskeys, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AuthSession, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AuthPasskeys, &mut fx);
             }
             FetchKind::AuthCreateInvite { .. } | FetchKind::AuthRevokeInvite(_) => {
-                self.fetch(FetchKind::AuthInvites, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AuthInvites, &mut fx);
             }
             FetchKind::AuthUpdateUserRoles { .. }
             | FetchKind::AuthResetUserPasskeys(_)
             | FetchKind::AuthRevokeUser(_) => {
-                self.fetch(FetchKind::AuthUsers, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AuthUsers, &mut fx);
             }
             FetchKind::AuthUpdateRoleFolioIndex(_) => {
-                self.fetch(FetchKind::AuthSession, &mut fx);
+                self.invalidate_and_fetch(FetchKind::AuthSession, &mut fx);
             }
             FetchKind::ObsTraces | FetchKind::ObsTracesFiltered { .. } => {
                 let first_empty_tid = self
@@ -2108,18 +2161,20 @@ impl Engine {
         }
     }
 
-    fn fetch_active_app_gate(&self, fx: &mut Vec<Effect>) {
+    fn fetch_active_app_gate(&mut self, fx: &mut Vec<Effect>) {
         if let Some(id) = self.store.active_application_latest_deployment() {
-            if !self.store.has_gate(id) {
-                self.fetch(FetchKind::Gate(id.to_owned()), fx);
+            let id = id.to_owned();
+            if !self.store.has_gate(&id) {
+                self.fetch(FetchKind::Gate(id), fx);
             }
         }
     }
 
-    fn fetch_latest_gate(&self, repo: &RepoId, fx: &mut Vec<Effect>) {
+    fn fetch_latest_gate(&mut self, repo: &RepoId, fx: &mut Vec<Effect>) {
         if let Some(id) = self.store.latest_deployment(repo) {
-            if !self.store.has_gate(id) {
-                self.fetch(FetchKind::Gate(id.to_owned()), fx);
+            let id = id.to_owned();
+            if !self.store.has_gate(&id) {
+                self.fetch(FetchKind::Gate(id), fx);
             }
         }
     }
@@ -2127,10 +2182,20 @@ impl Engine {
     /// The stream's response headers arrived with a 2xx status.
     pub fn on_stream_open(&mut self, s: StreamId, now_ms: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
-        let st = &mut self.streams[s.index()];
-        st.open = true;
-        st.opened_at = Some(now_ms);
-        st.reconnect_at = None;
+        let was_reconnecting = {
+            let st = &mut self.streams[s.index()];
+            st.open = true;
+            st.opened_at = Some(now_ms);
+            st.reconnect_at = None;
+            st.backoff.attempt() > 0
+        };
+        if s == StreamId::Ci {
+            self.last_ci_reconcile_poll_ms = now_ms;
+            if was_reconnecting && self.mode == Mode::Live && self.store.can_emit_operational_data()
+            {
+                self.fetch(FetchKind::CiQueue, &mut fx);
+            }
+        }
         self.update_conn(now_ms, &mut fx);
         fx
     }
@@ -2409,59 +2474,25 @@ impl Engine {
                             .saturating_add(LIVE_ACTIVE_JOB_POLL_MS)
                 {
                     let mut polled = false;
-                    let active_job_id = self
-                        .selected_job_id
-                        .filter(|id| {
-                            self.store.view().ci_jobs.iter().any(|j| {
-                                j.job_id == *id
-                                    && (j.queue_state == "Active" || j.queue_state == "Queued")
-                            })
-                        })
-                        .or_else(|| {
-                            self.store
-                                .view()
-                                .ci_jobs
-                                .iter()
-                                .find(|j| j.queue_state == "Active" || j.queue_state == "Queued")
-                                .map(|j| j.job_id)
-                        });
-                    if matches!(
+                    let obs_sse_open = self.streams[StreamId::Obs.index()].open;
+                    let ci_sse_open = self.streams[StreamId::Ci.index()].open;
+                    let is_obs_logs = matches!(
                         self.active_subview,
                         Some(SubView::Observability(ObservabilitySubView::Logs))
-                    ) {
-                        polled = true;
-                        if !self.active_obs_filter.is_empty() {
-                            let win = &self.store.view().observe.log_window;
-                            if self.store.obs_window_start_index() == 0
-                                && !win.loading_older
-                                && !win.loading_newer
-                            {
-                                self.fetch(
-                                    FetchKind::ObsLogsQueryPage {
-                                        query: self.active_obs_filter.query.clone(),
-                                        service: self.active_obs_filter.service.clone(),
-                                        severity: self.active_obs_filter.severity,
-                                        before: None,
-                                        limit: OBS_LOG_PAGE_SIZE,
-                                        gen: self.obs_log_query_gen,
-                                    },
-                                    &mut fx,
-                                );
-                            }
-                        } else {
-                            self.fetch(FetchKind::ObsLogs, &mut fx);
-                        }
-                        self.fetch(FetchKind::CiQueue, &mut fx);
-                    } else if matches!(self.active_subview, Some(SubView::Ci(CiSubView::QueueLogs)))
-                    {
-                        polled = true;
-                        if auth_has_policy(self.store.auth(), "obs:logs.read") {
+                    );
+                    let is_ci_queue_logs =
+                        self.active_subview == Some(SubView::Ci(CiSubView::QueueLogs));
+                    if is_obs_logs || is_ci_queue_logs {
+                        let wants_obs_logs =
+                            is_obs_logs || auth_has_policy(self.store.auth(), "obs:logs.read");
+                        if wants_obs_logs {
                             if !self.active_obs_filter.is_empty() {
                                 let win = &self.store.view().observe.log_window;
                                 if self.store.obs_window_start_index() == 0
                                     && !win.loading_older
                                     && !win.loading_newer
                                 {
+                                    polled = true;
                                     self.fetch(
                                         FetchKind::ObsLogsQueryPage {
                                             query: self.active_obs_filter.query.clone(),
@@ -2474,35 +2505,62 @@ impl Engine {
                                         &mut fx,
                                     );
                                 }
-                            } else {
+                            } else if !obs_sse_open {
+                                polled = true;
                                 self.fetch(FetchKind::ObsLogs, &mut fx);
                             }
                         }
-                        self.fetch(FetchKind::CiQueue, &mut fx);
+                        if !ci_sse_open {
+                            polled = true;
+                            self.fetch(FetchKind::CiQueue, &mut fx);
+                        } else if now_ms
+                            >= self
+                                .last_ci_reconcile_poll_ms
+                                .saturating_add(LIVE_SSE_RECONCILE_POLL_MS)
+                        {
+                            polled = true;
+                            self.last_ci_reconcile_poll_ms = now_ms;
+                            self.fetch(FetchKind::CiQueue, &mut fx);
+                        }
                     }
-                    if let Some(job_id) = active_job_id {
-                        polled = true;
-                        self.fetch(FetchKind::JobDetail(job_id), &mut fx);
-                        self.fetch_active_job_log(job_id, &mut fx);
-                    } else if self.active_subview == Some(SubView::Ci(CiSubView::QueueLogs)) {
-                        let missing_log_job_id = self
+                    if is_ci_queue_logs {
+                        let active_job_id = self
                             .selected_job_id
                             .filter(|id| {
-                                self.store
-                                    .view()
-                                    .ci_jobs
-                                    .iter()
-                                    .any(|j| j.job_id == *id && j.raw_log_lines.is_empty())
+                                self.store.view().ci_jobs.iter().any(|j| {
+                                    j.job_id == *id
+                                        && (j.queue_state == "Active" || j.queue_state == "Queued")
+                                })
                             })
                             .or_else(|| {
                                 self.store
                                     .view()
                                     .ci_jobs
-                                    .first()
-                                    .filter(|j| j.raw_log_lines.is_empty())
+                                    .iter()
+                                    .find(|j| {
+                                        j.queue_state == "Active" || j.queue_state == "Queued"
+                                    })
                                     .map(|j| j.job_id)
                             });
-                        if let Some(job_id) = missing_log_job_id {
+                        let target_job_id = active_job_id.or_else(|| {
+                            self.selected_job_id
+                                .filter(|id| {
+                                    self.store
+                                        .view()
+                                        .ci_jobs
+                                        .iter()
+                                        .any(|j| j.job_id == *id && j.raw_log_lines.is_empty())
+                                })
+                                .or_else(|| {
+                                    self.store
+                                        .view()
+                                        .ci_jobs
+                                        .first()
+                                        .filter(|j| j.raw_log_lines.is_empty())
+                                        .map(|j| j.job_id)
+                                })
+                        });
+                        if let Some(job_id) = target_job_id {
                             polled = true;
                             self.fetch(FetchKind::JobDetail(job_id), &mut fx);
                             self.fetch_active_job_log(job_id, &mut fx);
@@ -2571,6 +2629,82 @@ fn deny_403(fx: &mut Vec<Effect>, message: &str) {
         status: 403,
         message: message.to_owned(),
     })));
+}
+
+fn is_selection_scoped_url(url: &str) -> bool {
+    (url.contains("/api/repos/") && (url.ends_with("/summary") || url.ends_with("/topology")))
+        || url.contains("/api/cd/deployments?repo=")
+        || url.contains(paths::CD_RUNS)
+        || (url.contains("/api/cd/deployments/") && url.ends_with("/gate"))
+}
+
+const fn is_get_fetch(kind: &FetchKind) -> bool {
+    match kind {
+        FetchKind::Repos
+        | FetchKind::ClusterNodes
+        | FetchKind::CiQueue
+        | FetchKind::Summary(_)
+        | FetchKind::Topology(_)
+        | FetchKind::AllDeployments
+        | FetchKind::Deployments(_)
+        | FetchKind::CdRuns { .. }
+        | FetchKind::Gate(_)
+        | FetchKind::Leases
+        | FetchKind::RegPackages
+        | FetchKind::RegCanaries
+        | FetchKind::RegCasStatus
+        | FetchKind::ObsSmartscape
+        | FetchKind::ObsProblems
+        | FetchKind::ObsTraces
+        | FetchKind::ObsTracesFiltered { .. }
+        | FetchKind::ObsTraceDetail(_)
+        | FetchKind::ObsLogs
+        | FetchKind::ObsLogsOlder { .. }
+        | FetchKind::ObsMetrics
+        | FetchKind::ObsStoreStatus
+        | FetchKind::ObsSubsystemStatus
+        | FetchKind::ObsIngressOverview
+        | FetchKind::ObsIngressRoutes
+        | FetchKind::ObsIngressUpstreams
+        | FetchKind::ObsLogsQuery(_)
+        | FetchKind::ObsLogsQueryPage { .. }
+        | FetchKind::MrStatus
+        | FetchKind::MrConnection
+        | FetchKind::AuthSession
+        | FetchKind::AuthProfile
+        | FetchKind::AuthPasskeys
+        | FetchKind::AuthRoles
+        | FetchKind::AuthFolios
+        | FetchKind::AuthRoleFolioIndex
+        | FetchKind::AuthUsers
+        | FetchKind::AuthInvites
+        | FetchKind::JobDetail(_)
+        | FetchKind::JobLog(_) => true,
+        FetchKind::AbRollback { .. }
+        | FetchKind::SetSubsystemMaintenance { .. }
+        | FetchKind::AuthRedeem(_)
+        | FetchKind::AuthProfilePut { .. }
+        | FetchKind::AuthPasskeyRegisterFinish { .. }
+        | FetchKind::AuthPasskeyDelete { .. }
+        | FetchKind::AuthEnableRole(_)
+        | FetchKind::AuthDisableRole(_)
+        | FetchKind::AuthElevateFinish { .. }
+        | FetchKind::AuthRenewRole { .. }
+        | FetchKind::AuthLockRoles
+        | FetchKind::AuthActivity
+        | FetchKind::AuthUpsertRole(_)
+        | FetchKind::AuthDeleteRole(_)
+        | FetchKind::AuthUpsertFolio(_)
+        | FetchKind::AuthDeleteFolio(_)
+        | FetchKind::AuthUpdateRoleFolioIndex(_)
+        | FetchKind::AuthUpdateUserRoles { .. }
+        | FetchKind::AuthResetUserPasskeys(_)
+        | FetchKind::AuthRevokeUser(_)
+        | FetchKind::AuthCreateInvite { .. }
+        | FetchKind::AuthRevokeInvite(_)
+        | FetchKind::RestartJob(_)
+        | FetchKind::ResumeJob(_) => false,
+    }
 }
 
 const fn is_session_role_mutation(kind: &FetchKind) -> bool {

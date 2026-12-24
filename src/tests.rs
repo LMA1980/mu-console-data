@@ -540,6 +540,14 @@ fn engine_handles_unknown_scenarios_routes_and_wire_errors() {
         source: DataSource::Live,
     })));
     resolve_operator_session(&mut eng, 5);
+    // Complete bootstrap GETs so subsequent route/subview transitions issue fresh GETs.
+    eng.on_fetch(
+        &FetchKind::CiQueue,
+        Ok(r#"{"queue_depth":0,"concurrency":1,"active_jobs":[],"queued_jobs":[],"recent_jobs":[]}"#.into()),
+        6,
+    );
+    eng.on_fetch(&FetchKind::RegPackages, Ok("[]".into()), 6);
+    eng.on_fetch(&FetchKind::ObsTraces, Ok("[]".into()), 6);
 
     // Subscribe route selects repo + submodule; Page and SetCrtFont emit no upstream effects.
     let fx = eng.handle(
@@ -935,7 +943,17 @@ fn live_cluster_nodes_ci_queue_and_non_empty_aux_views_regression() {
     assert_eq!(v.ci_jobs[1].queue_state, "Passed");
 
     // Verify SelectJob + JobLog hydration and string job_id resolution for RestartJob / ResumeJob.
+    // Complete the auto-dispatched JobDetail/JobLog from CiQueue ingestion before SelectJob re-fetches.
     let active_u64 = v.ci_jobs[0].job_id;
+    eng.on_fetch(
+        &FetchKind::JobDetail(active_u64),
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        35,
+    );
+    eng.on_fetch(&FetchKind::JobLog(active_u64), Ok(String::new()), 35);
     let sel_fx = eng.handle(UiCommand::SelectJob { job_id: active_u64 }, 36);
     assert!(sel_fx.iter().any(|e| matches!(
         e,
@@ -1173,7 +1191,38 @@ fn live_sse_push_and_active_job_log_tailing() {
     assert_eq!(v.ci_jobs[0].queue_state, "Active");
     let job_id = v.ci_jobs[0].job_id;
 
-    // 2. Engine::tick at >= 2_000ms polls JobDetail + JobLog for the active job.
+    // 2. While active_subview is None (not QueueLogs), tick must NOT poll JobDetail/JobLog.
+    let non_q_tick_fx = eng.tick(2_005);
+    assert!(!non_q_tick_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::JobDetail(_) | FetchKind::JobLog(_),
+            ..
+        }
+    )));
+
+    // Selecting CI > Queue & Logs polls active job details/log while StreamId::Ci suppresses 2s CiQueue.
+    let _ = eng.handle(
+        UiCommand::SelectSubView(SubView::Ci(CiSubView::QueueLogs)),
+        2_006,
+    );
+    eng.on_fetch(
+        &FetchKind::CiQueue,
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        2_007,
+    );
+    eng.on_fetch(
+        &FetchKind::JobDetail(job_id),
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        2_007,
+    );
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 2_008);
     let tick_fx = eng.tick(2_010);
     assert!(tick_fx.iter().any(|e| matches!(
         e,
@@ -1184,6 +1233,13 @@ fn live_sse_push_and_active_job_log_tailing() {
         e,
         Effect::Fetch { kind: FetchKind::JobLog(id), url }
         if *id == job_id && url == "/api/obs/v1/jobs/job-1794054805-5cec9056/log"
+    )));
+    assert!(!tick_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
     )));
 
     // 3. SSE event: job_stage_changed updates Store.ci_jobs stage state and triggers refresh fetches.
@@ -1203,11 +1259,21 @@ fn live_sse_push_and_active_job_log_tailing() {
     assert_eq!(v_after.ci_jobs[0].stages[0].state, StageState::Passed);
     assert_eq!(v_after.ci_jobs[0].queue_state, "Passed");
 
-    // 4. Switching to OBS > Logs polls ObsLogs + CiQueue on live tick even when no CI job is running.
+    // 4. Switching to OBS > Logs polls ObsLogs while StreamId::Obs is closed, and skips 2s CiQueue while StreamId::Ci is open.
+    eng.on_fetch(&FetchKind::ObsLogs, Ok("[]".into()), 2_150);
+    eng.on_fetch(
+        &FetchKind::CiQueue,
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        2_150,
+    );
     let _ = eng.handle(
         UiCommand::SelectSubView(SubView::Observability(ObservabilitySubView::Logs)),
         2_200,
     );
+    eng.on_fetch(&FetchKind::ObsLogs, Ok("[]".into()), 2_250);
     let obs_tick_fx = eng.tick(4_020);
     assert!(obs_tick_fx.iter().any(|e| matches!(
         e,
@@ -1216,7 +1282,7 @@ fn live_sse_push_and_active_job_log_tailing() {
             ..
         }
     )));
-    assert!(obs_tick_fx.iter().any(|e| matches!(
+    assert!(!obs_tick_fx.iter().any(|e| matches!(
         e,
         Effect::Fetch {
             kind: FetchKind::CiQueue,
@@ -1224,10 +1290,29 @@ fn live_sse_push_and_active_job_log_tailing() {
         }
     )));
 
-    // 5. Switching to CI > Queue & Logs polls CiQueue + ObsLogs and hydrates missing job logs on tick.
+    // 5. Switching to CI > Queue & Logs with StreamId::Ci closed resumes CiQueue 2s polling and hydrates missing job logs on tick.
+    eng.on_stream_closed(StreamId::Ci, None, 4_050);
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 4_060);
+    eng.on_fetch(
+        &FetchKind::CiQueue,
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        4_060,
+    );
     let _ = eng.handle(
         UiCommand::SelectSubView(SubView::Ci(CiSubView::QueueLogs)),
         4_100,
+    );
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 4_150);
+    eng.on_fetch(
+        &FetchKind::CiQueue,
+        Err(HttpError {
+            status: 504,
+            message: String::new(),
+        }),
+        4_150,
     );
     let ci_tick_fx = eng.tick(6_030);
     assert!(ci_tick_fx.iter().any(|e| matches!(
@@ -2167,6 +2252,7 @@ fn m2_eight_area_subview_polling_commands_and_sse_round_trip() {
             ..
         }
     )));
+    eng.on_fetch(&FetchKind::AuthRoles, Ok("[]".into()), 71);
     let rf_fx = eng.handle(
         UiCommand::SelectSubView(SubView::Platform(PlatformSubView::RolesAndFolios)),
         72,
@@ -2329,6 +2415,8 @@ fn cold_boot_elevated_non_admin_expiry_preserves_baseline_and_blocks_maintenance
         16,
     );
 
+    // Complete bootstrap ObsSubsystemStatus before navigating to Platform::Maintenance.
+    eng.on_fetch(&FetchKind::ObsSubsystemStatus, Ok("[]".into()), 17);
     // Navigating to Platform::Maintenance must NOT emit POST /api/auth/activity nor extend idle_timer.
     let maint_fx = eng.handle(
         UiCommand::SelectSubView(SubView::Platform(PlatformSubView::Maintenance)),
@@ -4530,13 +4618,26 @@ fn ab_deploy_multi_application_catalog_and_switching_without_ci_repos() {
     )));
     assert!(eng.store().selection().is_none());
 
-    // Entering any Area::AbDeploy subview dispatches FetchKind::AllDeployments.
+    // Entering any Area::AbDeploy subview while bootstrap AllDeployments is in flight coalesces;
+    // once completed, each subview transition dispatches FetchKind::AllDeployments.
+    let dup_sv_fx = eng.handle(
+        UiCommand::SelectSubView(SubView::AbDeploy(AbDeploySubView::IntegrationGate)),
+        14,
+    );
+    assert!(!dup_sv_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::AllDeployments,
+            ..
+        }
+    )));
     for sv in [
         AbDeploySubView::IntegrationGate,
         AbDeploySubView::DeploymentsSlots,
         AbDeploySubView::GateTestLogs,
         AbDeploySubView::ActiveLeases,
     ] {
+        eng.on_fetch(&FetchKind::AllDeployments, Ok("[]".into()), 15);
         let sv_fx = eng.handle(UiCommand::SelectSubView(SubView::AbDeploy(sv)), 15);
         assert!(
             sv_fx.iter().any(|e| matches!(
@@ -4715,7 +4816,8 @@ fn ab_deploy_multi_application_catalog_and_switching_without_ci_repos() {
         }
     )));
 
-    // Unknown CD deployment SSE event dispatches FetchKind::AllDeployments.
+    // Unknown CD deployment SSE event dispatches FetchKind::AllDeployments once prior fetch completes.
+    eng.on_fetch(&FetchKind::AllDeployments, Ok(all_deps_json.into()), 42);
     let sse_fx = eng.on_stream_chunk(
         StreamId::Cd,
         b"event: it_progress\ndata: {\"deployment_id\":\"dep-new-99\",\"test_name\":\"it_boot\",\"critical\":true,\"state\":\"running\",\"duration_ms\":10,\"timestamp_epoch_ms\":45}\n\n",
@@ -5538,4 +5640,335 @@ fn system_unredacted_read_clears_stale_nodes_topology_and_live_smartscape_hosts(
     store.apply(crate::store::Input::AuthSession(sess), 30);
     assert!(store.view().nodes.is_empty());
     assert!(store.take_unredacted_refresh().ci);
+}
+
+#[test]
+fn parse_fetch_handles_explicit_null_ci_queue_metrics_and_local_dtos() {
+    use crate::api::parse_fetch;
+    use crate::store::Input;
+
+    let queue_json = r#"{
+        "queue_depth": 1,
+        "concurrency": 1,
+        "active_jobs": [],
+        "queued_jobs": [],
+        "recent_jobs": [{
+            "job": {
+                "id": "job-1794054805-11112222",
+                "repo_name": "LMA1980/mu-console-data",
+                "ref_name": "refs/heads/main",
+                "commit_sha": "111122223333"
+            },
+            "status": { "state": "Completed" },
+            "metrics": {
+                "quality_score": null,
+                "letter_grade": null,
+                "coverage_pct": null,
+                "tests_passed": null,
+                "tests_total": null,
+                "clippy_warnings": null,
+                "advisories_count": null,
+                "benchmark_summary": null
+            },
+            "stages": [],
+            "elapsed_secs": null,
+            "wait_secs": null,
+            "position": null
+        }]
+    }"#;
+    let Input::CiQueue(dto) = parse_fetch(&FetchKind::CiQueue, queue_json).expect("parse ci queue")
+    else {
+        panic!("expected CiQueue");
+    };
+    let metrics = dto.recent_jobs[0].metrics.as_ref().expect("metrics");
+    assert!((metrics.coverage_pct - 0.0).abs() < f64::EPSILON);
+    assert_eq!(metrics.quality_score, 0);
+    assert_eq!(metrics.tests_passed, 0);
+    assert_eq!(metrics.tests_total, 0);
+    assert_eq!(metrics.clippy_warnings, 0);
+    assert_eq!(metrics.advisories_count, 0);
+
+    let metrics_json = r#"{
+        "series": [],
+        "cluster_efficiency": [{
+            "arch": null,
+            "cpu_cluster": null,
+            "vlen_bits": null,
+            "run_count": null,
+            "avg_ns_per_iter": null,
+            "min_ns_per_iter": null,
+            "max_ns_per_iter": null
+        }]
+    }"#;
+    let Input::ObsMetrics(series) =
+        parse_fetch(&FetchKind::ObsMetrics, metrics_json).expect("parse obs metrics")
+    else {
+        panic!("expected ObsMetrics");
+    };
+    assert_eq!(series.len(), 1);
+    assert_eq!(series[0].rps, 0);
+
+    let flex_sub_json = r#"{
+        "subsystems": [{
+            "subsystem": null,
+            "effective_status": "live",
+            "updated_at_ms": null,
+            "active_incidents": null
+        }]
+    }"#;
+    let Input::ObsSubsystemStatus(entries) =
+        parse_fetch(&FetchKind::ObsSubsystemStatus, flex_sub_json).expect("parse flex subsystems")
+    else {
+        panic!("expected ObsSubsystemStatus");
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].updated_at_ms, 0);
+    assert_eq!(entries[0].active_incidents, 0);
+}
+
+#[test]
+fn http_504_is_optional_for_subsystems_but_fatal_for_auth_session() {
+    let mut eng = Engine::new(401);
+    let _ = eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+
+    let auth_err_fx = eng.on_fetch(
+        &FetchKind::AuthSession,
+        Err(HttpError {
+            status: 504,
+            message: "Gateway Timeout".into(),
+        }),
+        10,
+    );
+    assert!(auth_err_fx.iter().any(|e| matches!(
+        e,
+        Effect::Post(DataEvent::Error(UiError::Http { status: 504, message }))
+            if message == "GET /api/auth/session: Gateway Timeout"
+    )));
+    assert_eq!(eng.store().auth().status, AuthStatus::Unresolved);
+    assert!(!eng.store().can_emit_operational_data());
+
+    let _ = resolve_operator_session(&mut eng, 20);
+    let obs_err_fx = eng.on_fetch(
+        &FetchKind::ObsSubsystemStatus,
+        Err(HttpError {
+            status: 504,
+            message: "Gateway Timeout".into(),
+        }),
+        30,
+    );
+    assert!(
+        !obs_err_fx
+            .iter()
+            .any(|e| matches!(e, Effect::Post(DataEvent::Error(_)))),
+        "unexpected error for optional ObsSubsystemStatus 504: {obs_err_fx:?}"
+    );
+}
+
+#[test]
+fn concurrent_in_flight_gets_deduplicate_until_completion_or_retry() {
+    let mut eng = Engine::new(402);
+    let _ = eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    let boot_fx = resolve_operator_session(&mut eng, 5);
+    assert!(boot_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
+    assert!(boot_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+
+    // Calling SelectSubView while bootstrap GETs are still in flight coalesces identical URLs.
+    let sub_fx = eng.handle(
+        UiCommand::SelectSubView(SubView::Observability(ObservabilitySubView::Logs)),
+        10,
+    );
+    let urls: Vec<&str> = sub_fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Fetch { url, .. } => Some(url.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !urls
+            .iter()
+            .any(|u| *u == "/api/queue" || u.starts_with("/api/obs/v1/logs")),
+        "expected in-flight CiQueue and ObsLogs to deduplicate, got {urls:?}"
+    );
+
+    // Completing CiQueue and ObsLogs via on_fetch_gen allows a subsequent SelectSubView to fetch again.
+    let gen = eng.selection_gen();
+    eng.on_fetch_gen(
+        gen,
+        &FetchKind::CiQueue,
+        Ok(r#"{"queue_depth":0,"concurrency":1,"active_jobs":[],"queued_jobs":[],"recent_jobs":[]}"#.into()),
+        15,
+    );
+    eng.on_fetch_gen(gen, &FetchKind::ObsLogs, Ok("[]".into()), 16);
+    let refetch_fx = eng.handle(
+        UiCommand::SelectSubView(SubView::Observability(ObservabilitySubView::Logs)),
+        20,
+    );
+    assert_eq!(
+        refetch_fx
+            .iter()
+            .filter(|e| matches!(
+                e,
+                Effect::Fetch {
+                    kind: FetchKind::CiQueue,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        refetch_fx
+            .iter()
+            .filter(|e| matches!(
+                e,
+                Effect::Fetch {
+                    kind: FetchKind::ObsLogs,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+
+    // Retry clears in_flight_gets so hung GETs can be re-issued immediately.
+    let retry_fx = eng.handle(UiCommand::Retry, 25);
+    assert!(retry_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
+    assert!(retry_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn sse_open_suppresses_2s_queue_and_logs_polling_and_scopes_job_polling_to_queue_logs() {
+    use crate::engine::LIVE_SSE_RECONCILE_POLL_MS;
+
+    let mut eng = Engine::new(403);
+    let _ = eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    let _ = resolve_operator_session(&mut eng, 5);
+    eng.on_stream_open(StreamId::Ci, 10);
+    eng.on_stream_open(StreamId::Obs, 10);
+
+    // Complete bootstrap GETs so suppression checks specifically test tick() rather than in_flight_gets.
+    let empty_q = r#"{"queue_depth":0,"concurrency":1,"active_jobs":[{"elapsed_secs":2,"wait_secs":0,"position":0,"record":{"job":{"id":"job-1794054805-abcd1234","repo_name":"LMA1980/mu-console","ref_name":"refs/heads/main","commit_sha":"abcd12345678","event_type":"push"},"status":{"state":"Running"},"stages":[]}}],"queued_jobs":[],"recent_jobs":[]}"#;
+    eng.on_fetch(&FetchKind::CiQueue, Ok(empty_q.into()), 15);
+    let job_id = eng.store().view().ci_jobs[0].job_id;
+    eng.on_fetch(&FetchKind::JobDetail(job_id), Ok("{}".into()), 16);
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 16);
+    eng.on_fetch(&FetchKind::ObsLogs, Ok("[]".into()), 16);
+
+    // On Scorecards, neither JobDetail/JobLog nor CiQueue/ObsLogs poll every 2s.
+    let _ = eng.handle(
+        UiCommand::SelectSubView(SubView::Ci(CiSubView::Scorecards)),
+        20,
+    );
+    let sc_tick = eng.tick(2_020);
+    assert!(!sc_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::JobDetail(_)
+                | FetchKind::JobLog(_)
+                | FetchKind::CiQueue
+                | FetchKind::ObsLogs,
+            ..
+        }
+    )));
+
+    // On QueueLogs with both SSE streams healthy, 2s tick polls JobDetail/JobLog ONLY (not CiQueue/ObsLogs).
+    let _ = eng.handle(
+        UiCommand::SelectSubView(SubView::Ci(CiSubView::QueueLogs)),
+        2_030,
+    );
+    eng.on_fetch(&FetchKind::CiQueue, Ok(empty_q.into()), 2_035);
+    eng.on_fetch(&FetchKind::ObsLogs, Ok("[]".into()), 2_035);
+    eng.on_fetch(&FetchKind::JobDetail(job_id), Ok("{}".into()), 2_035);
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 2_035);
+    let ql_tick = eng.tick(4_050);
+    assert!(ql_tick.iter().any(
+        |e| matches!(e, Effect::Fetch { kind: FetchKind::JobDetail(id), .. } if *id == job_id)
+    ));
+    assert!(ql_tick
+        .iter()
+        .any(|e| matches!(e, Effect::Fetch { kind: FetchKind::JobLog(id), .. } if *id == job_id)));
+    assert!(!ql_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue | FetchKind::ObsLogs,
+            ..
+        }
+    )));
+
+    // At 30s reconcile interval, healthy StreamId::Ci runs a single slow CiQueue reconciliation.
+    eng.on_fetch(&FetchKind::JobDetail(job_id), Ok("{}".into()), 4_060);
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 4_060);
+    let reconcile_tick = eng.tick(10 + LIVE_SSE_RECONCILE_POLL_MS);
+    assert!(reconcile_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
+    assert!(!reconcile_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+
+    // Closing both streams immediately resumes 2s polling of CiQueue and ObsLogs.
+    eng.on_fetch(&FetchKind::CiQueue, Ok(empty_q.into()), 30_020);
+    eng.on_fetch(&FetchKind::JobDetail(job_id), Ok("{}".into()), 30_020);
+    eng.on_fetch(&FetchKind::JobLog(job_id), Ok(String::new()), 30_020);
+    eng.on_stream_closed(StreamId::Ci, None, 30_100);
+    eng.on_stream_closed(StreamId::Obs, None, 30_100);
+    let fallback_tick = eng.tick(32_020);
+    assert!(fallback_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
+    assert!(fallback_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsLogs,
+            ..
+        }
+    )));
+
+    // Reopening StreamId::Ci after a disconnect triggers a reconnect sync for CiQueue.
+    eng.on_fetch(&FetchKind::CiQueue, Ok(empty_q.into()), 32_030);
+    let reopen_fx = eng.on_stream_open(StreamId::Ci, 32_100);
+    assert!(reopen_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
 }
