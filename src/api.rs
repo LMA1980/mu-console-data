@@ -2,8 +2,8 @@
 //! REST and SSE payload decoding into store [`Input`]s.
 
 use mu_console_protocol::dto::{
-    AbRollbackResponseDto, AuthSessionDto, BranchCreatedDto, BranchDeletedDto, CanaryBundleDto,
-    CasStatusDto, CdRunDto, CiQueueDto, CiQueueJobRecordDto, ClusterNodeDto,
+    null_default, AbRollbackResponseDto, AuthSessionDto, BranchCreatedDto, BranchDeletedDto,
+    CanaryBundleDto, CasStatusDto, CdRunDto, CiQueueDto, CiQueueJobRecordDto, ClusterNodeDto,
     CreatedInviteResponseDto, DeploymentDto, GateDto, IngressOverviewDto, IngressRouteDto,
     IngressUpstreamDto, InviteRecordDto, ItProgressDto, JobStageChangedDto, LeaseDto,
     LeaseExpiredDto, MaintenanceMode, MetricSeriesDto, ModelRunnerConnectionDto,
@@ -223,7 +223,7 @@ enum ReposEnvelope {
 enum ClusterNodesEnvelope {
     List(Vec<ClusterNodeDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         nodes: Vec<ClusterNodeDto>,
     },
 }
@@ -233,7 +233,7 @@ enum ClusterNodesEnvelope {
 enum JobsEnvelope {
     List(Vec<CiQueueJobRecordDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         jobs: Vec<CiQueueJobRecordDto>,
     },
 }
@@ -243,7 +243,7 @@ enum JobsEnvelope {
 enum CdRunsEnvelope {
     List(Vec<CdRunDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         runs: Vec<CdRunDto>,
     },
 }
@@ -253,7 +253,7 @@ enum CdRunsEnvelope {
 enum PasskeysEnvelope {
     List(Vec<PasskeySummaryDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         passkeys: Vec<PasskeySummaryDto>,
     },
 }
@@ -263,7 +263,7 @@ enum PasskeysEnvelope {
 enum RolesEnvelope {
     List(Vec<RoleSpecDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         roles: Vec<RoleSpecDto>,
     },
 }
@@ -273,7 +273,7 @@ enum RolesEnvelope {
 enum FoliosEnvelope {
     List(Vec<PolicyFolioDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         folios: Vec<PolicyFolioDto>,
     },
 }
@@ -283,7 +283,7 @@ enum FoliosEnvelope {
 enum UsersEnvelope {
     List(Vec<PlatformUserDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         users: Vec<PlatformUserDto>,
     },
 }
@@ -293,14 +293,14 @@ enum UsersEnvelope {
 enum InvitesEnvelope {
     List(Vec<InviteRecordDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         invites: Vec<InviteRecordDto>,
     },
 }
 
 #[derive(Deserialize)]
 struct FlexSubsystemEntry {
-    #[serde(default, alias = "id")]
+    #[serde(default, alias = "id", deserialize_with = "null_default")]
     subsystem: SubsystemId,
     #[serde(default, alias = "state")]
     effective_status: Option<String>,
@@ -314,11 +314,11 @@ struct FlexSubsystemEntry {
     summary: Option<String>,
     #[serde(default)]
     updated_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     updated_at_ms: i64,
     #[serde(default, alias = "expires_at_ms")]
     auto_clear_at_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     active_incidents: u32,
 }
 
@@ -389,12 +389,12 @@ impl From<FlexSubsystemEntry> for SubsystemStatusEntryDto {
 enum FlexSubsystemsResponse {
     Entries(Vec<SubsystemStatusEntryDto>),
     ProtocolEnvelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         subsystems: Vec<SubsystemStatusEntryDto>,
     },
     FlexList(Vec<FlexSubsystemEntry>),
     FlexEnvelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         subsystems: Vec<FlexSubsystemEntry>,
     },
 }
@@ -480,7 +480,7 @@ fn parse_passkey_delete_body(credential_id: &str, body: &str) -> Result<Input, S
 enum PackagesEnvelope {
     List(Vec<PackageDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         packages: Vec<PackageDto>,
     },
 }
@@ -575,11 +575,11 @@ impl From<RawCanaryBundleDto> for CanaryBundleDto {
 enum CanariesEnvelope {
     List(Vec<RawCanaryBundleDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         bundles: Vec<RawCanaryBundleDto>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         canaries: Vec<RawCanaryBundleDto>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         taints: Vec<TaintedDigestDto>,
     },
 }
@@ -589,7 +589,7 @@ enum CanariesEnvelope {
 enum ProblemsEnvelope {
     List(Vec<ProblemDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         problems: Vec<ProblemDto>,
     },
 }
@@ -599,17 +599,9 @@ enum ProblemsEnvelope {
 enum TracesEnvelope {
     List(Vec<TraceDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         traces: Vec<TraceDto>,
     },
-}
-
-fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
@@ -703,11 +695,11 @@ pub struct ObsLogsPageDto {
 enum LogsEnvelope {
     List(Vec<RawObsLogItemDto>),
     Envelope {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         logs: Vec<RawObsLogItemDto>,
         #[serde(default)]
         next_cursor: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_default")]
         has_more: bool,
         #[serde(default)]
         total_matched: Option<u64>,
@@ -758,19 +750,19 @@ impl LogsEnvelope {
 
 #[derive(Deserialize)]
 struct ClusterEfficiencyDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     arch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     cpu_cluster: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     vlen_bits: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     run_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     avg_ns_per_iter: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     min_ns_per_iter: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     max_ns_per_iter: f64,
 }
 
