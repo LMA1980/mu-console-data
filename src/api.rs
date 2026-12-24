@@ -300,10 +300,14 @@ enum InvitesEnvelope {
 
 #[derive(Deserialize)]
 struct FlexSubsystemEntry {
-    #[serde(default, alias = "id", deserialize_with = "null_default")]
-    subsystem: SubsystemId,
-    #[serde(default, alias = "state")]
+    #[serde(default)]
+    subsystem: Option<SubsystemId>,
+    #[serde(default)]
+    id: Option<SubsystemId>,
+    #[serde(default)]
     effective_status: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
     #[serde(default)]
     probe_status: Option<String>,
     #[serde(default)]
@@ -316,8 +320,10 @@ struct FlexSubsystemEntry {
     updated_by: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     updated_at_ms: i64,
-    #[serde(default, alias = "expires_at_ms")]
+    #[serde(default)]
     auto_clear_at_ms: Option<i64>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
     #[serde(default, deserialize_with = "null_default")]
     active_incidents: u32,
 }
@@ -361,7 +367,8 @@ fn parse_maintenance_mode_str(
 
 impl From<FlexSubsystemEntry> for SubsystemStatusEntryDto {
     fn from(raw: FlexSubsystemEntry) -> Self {
-        let effective = parse_subsystem_status_str(raw.effective_status.as_deref());
+        let effective =
+            parse_subsystem_status_str(raw.effective_status.as_deref().or(raw.state.as_deref()));
         let probe = raw
             .probe_status
             .as_deref()
@@ -369,7 +376,7 @@ impl From<FlexSubsystemEntry> for SubsystemStatusEntryDto {
         let mode =
             parse_maintenance_mode_str(raw.mode.as_deref(), effective, raw.maintenance_active);
         Self {
-            subsystem: raw.subsystem,
+            subsystem: raw.subsystem.or(raw.id).unwrap_or_default(),
             effective_status: effective,
             probe_status: probe,
             mode,
@@ -378,6 +385,7 @@ impl From<FlexSubsystemEntry> for SubsystemStatusEntryDto {
             updated_at_ms: u64::try_from(raw.updated_at_ms.max(0)).unwrap_or(0),
             auto_clear_at_ms: raw
                 .auto_clear_at_ms
+                .or(raw.expires_at_ms)
                 .and_then(|ms| u64::try_from(ms.max(0)).ok()),
             active_incidents: raw.active_incidents,
         }
@@ -492,12 +500,18 @@ struct RawCanaryBundleDto {
     owner: Option<String>,
     #[serde(default)]
     repo: Option<String>,
-    #[serde(default, alias = "service_name")]
+    #[serde(default)]
     service: Option<String>,
-    #[serde(default, alias = "binary_digest")]
+    #[serde(default)]
+    service_name: Option<String>,
+    #[serde(default)]
     artifact_digest: Option<String>,
-    #[serde(default, alias = "status")]
+    #[serde(default)]
+    binary_digest: Option<String>,
+    #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
     #[serde(default)]
     taint_reason: Option<String>,
     #[serde(default)]
@@ -517,7 +531,7 @@ fn parse_canary_state(raw: Option<&str>) -> CanaryBundleState {
 
 impl From<RawCanaryBundleDto> for CanaryBundleDto {
     fn from(r: RawCanaryBundleDto) -> Self {
-        let raw_digest = r.artifact_digest.unwrap_or_default();
+        let raw_digest = r.artifact_digest.or(r.binary_digest).unwrap_or_default();
         let hex_part = raw_digest
             .strip_prefix("sha256:")
             .unwrap_or(&raw_digest)
@@ -560,9 +574,9 @@ impl From<RawCanaryBundleDto> for CanaryBundleDto {
             bundle_id,
             owner: r.owner.unwrap_or_default(),
             repo: r.repo.unwrap_or_default(),
-            service: r.service.unwrap_or_default(),
+            service: r.service.or(r.service_name).unwrap_or_default(),
             artifact_digest,
-            state: parse_canary_state(r.state.as_deref()),
+            state: parse_canary_state(r.state.as_deref().or(r.status.as_deref())),
             taint_reason: r.taint_reason,
             deployment_id,
             trace_id,
@@ -607,12 +621,16 @@ enum TracesEnvelope {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RawObsLogItemDto {
-    #[serde(default, alias = "timestamp_ns", deserialize_with = "null_default")]
-    timestamp_unix_nano: i64,
+    #[serde(default)]
+    timestamp_unix_nano: Option<i64>,
+    #[serde(default)]
+    timestamp_ns: Option<i64>,
     #[serde(default, deserialize_with = "null_default")]
     timestamp_ms: u64,
-    #[serde(default, alias = "severity_text", deserialize_with = "null_default")]
-    severity: LogSeverity,
+    #[serde(default)]
+    severity: Option<LogSeverity>,
+    #[serde(default)]
+    severity_text: Option<LogSeverity>,
     #[serde(default, deserialize_with = "null_default")]
     service: String,
     #[serde(default, deserialize_with = "null_default")]
@@ -621,8 +639,10 @@ struct RawObsLogItemDto {
     span_id: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     trace_id: String,
-    #[serde(default, alias = "body", deserialize_with = "null_default")]
-    message: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     line_no: u32,
     #[serde(default, deserialize_with = "null_default")]
@@ -630,6 +650,26 @@ struct RawObsLogItemDto {
 }
 
 impl RawObsLogItemDto {
+    fn resolved_timestamp_unix_nano(&self) -> i64 {
+        self.timestamp_unix_nano
+            .filter(|&v| v != 0)
+            .or(self.timestamp_ns)
+            .unwrap_or_default()
+    }
+
+    fn resolved_severity(&self) -> LogSeverity {
+        self.severity.or(self.severity_text).unwrap_or_default()
+    }
+
+    fn resolved_message(&self) -> String {
+        self.message
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.body.as_deref())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     fn resolved_service(&self) -> String {
         if !self.service.trim().is_empty() {
             self.service.clone()
@@ -647,7 +687,7 @@ impl RawObsLogItemDto {
     }
 
     fn into_cached_log(self) -> CachedObsLog {
-        let timestamp_unix_nano = self.timestamp_unix_nano;
+        let timestamp_unix_nano = self.resolved_timestamp_unix_nano();
         let line_no = self.line_no;
         let dedup_hash = self.dedup_hash;
         let dto = self.into_otel_dto();
@@ -665,18 +705,21 @@ impl RawObsLogItemDto {
     fn into_otel_dto(self) -> OtelLogDto {
         let service = self.resolved_service();
         let span_id = self.resolved_span_id();
+        let timestamp_unix_nano = self.resolved_timestamp_unix_nano();
+        let severity = self.resolved_severity();
+        let message = self.resolved_message();
         let timestamp_ms = if self.timestamp_ms > 0 {
             self.timestamp_ms
         } else {
-            u64::try_from(self.timestamp_unix_nano.max(0)).unwrap_or(0) / 1_000_000
+            u64::try_from(timestamp_unix_nano.max(0)).unwrap_or(0) / 1_000_000
         };
         OtelLogDto {
             timestamp_ms,
-            severity: self.severity,
+            severity,
             service,
             span_id,
             trace_id: self.trace_id,
-            message: self.message,
+            message,
         }
     }
 }
@@ -1292,7 +1335,7 @@ pub fn parse_event(stream: StreamId, event: &str, data: &str) -> Result<Option<I
         (StreamId::Cd, "lease_expired") => Input::LeaseExpired(json::<LeaseExpiredDto>(data)?),
         (StreamId::Obs, "log_entry") => {
             let raw = json::<RawObsLogItemDto>(data)?;
-            if raw.timestamp_unix_nano > 0 || raw.line_no > 0 || raw.dedup_hash > 0 {
+            if raw.resolved_timestamp_unix_nano() > 0 || raw.line_no > 0 || raw.dedup_hash > 0 {
                 Input::ObsLogStreamItem(raw.into_cached_log())
             } else {
                 Input::ObsLogEntry(raw.into_otel_dto())
@@ -2342,5 +2385,196 @@ pub(crate) mod tests {
         assert_eq!(item.dedup_hash, 987_654_321);
         assert!(item.has_server_hash);
         assert_eq!(item.cursor(), "1793858300000123456:12:987654321");
+    }
+
+    #[test]
+    fn parse_fetch_dual_key_trace_logs_subsystems_and_canaries() {
+        let trace_json = r#"{
+          "trace_id": "18f4175097fe4f6900000000000031e1",
+          "root_service": "muobserve-hub",
+          "root_operation": "GET /api/obs/v1/traces",
+          "duration_us": 4200,
+          "spans": [
+            {
+              "span_id": "sp-root",
+              "service": "muobserve-hub",
+              "service_name": "muobserve-hub-legacy",
+              "operation": "http.request",
+              "span_name": "http.request.legacy",
+              "start_offset_us": 0,
+              "duration_us": 4200,
+              "self_time_us": 1200,
+              "is_critical_path": true,
+              "status": "ok",
+              "status_code": "STATUS_CODE_OK",
+              "node_id": "node-a"
+            }
+          ],
+          "correlated_logs": [
+            {
+              "timestamp_unix_nano": 1793858300000123456,
+              "timestamp_ns": 1793858300000000000,
+              "severity": "WARN",
+              "severity_text": "INFO",
+              "service": "muobserve-hub",
+              "service_name": "muobserve-hub-legacy",
+              "span_id": "sp-root",
+              "trace_id": "18f4175097fe4f6900000000000031e1",
+              "message": "slow query",
+              "body": "slow query legacy"
+            }
+          ],
+          "correlated_metrics": [
+            {
+              "metric_name": "http.server.duration",
+              "value_f64": 4.2,
+              "unit": "ms"
+            }
+          ]
+        }"#;
+        let Input::ObsTraceDetail(trace) = parse_fetch(
+            &FetchKind::ObsTraceDetail("18f4175097fe4f6900000000000031e1".into()),
+            trace_json,
+        )
+        .expect("dual-key trace detail") else {
+            panic!("expected ObsTraceDetail");
+        };
+        assert_eq!(trace.trace_id, "18f4175097fe4f6900000000000031e1");
+        assert_eq!(trace.spans.len(), 1);
+        assert_eq!(trace.spans[0].service, "muobserve-hub");
+        assert_eq!(trace.spans[0].operation, "http.request");
+        assert!(trace.spans[0].critical_path);
+        assert_eq!(trace.spans[0].status, "ok");
+        assert_eq!(trace.spans[0].status_code, "STATUS_CODE_OK");
+        assert_eq!(trace.spans[0].hardware_class, "node-a");
+        assert_eq!(trace.correlated_logs.len(), 1);
+
+        let logs_json = r#"{
+          "logs": [
+            {
+              "timestamp_unix_nano": 1793858300000123456,
+              "timestamp_ns": 1793858300000000000,
+              "severity": "ERROR",
+              "severity_text": "INFO",
+              "service": "muobserve-collector",
+              "service_name": "collector-legacy",
+              "message": "primary msg",
+              "body": "legacy body",
+              "line_no": 4,
+              "dedup_hash": 42
+            },
+            {
+              "timestamp_unix_nano": null,
+              "timestamp_ns": 1793858301000000000,
+              "severity": null,
+              "severity_text": "WARN",
+              "service": "",
+              "service_name": "collector-fallback",
+              "message": null,
+              "body": "fallback body"
+            }
+          ]
+        }"#;
+        let Input::ObsLogsPage(page) =
+            parse_fetch(&FetchKind::ObsLogs, logs_json).expect("dual-key obs logs")
+        else {
+            panic!("expected ObsLogsPage");
+        };
+        assert_eq!(page.logs.len(), 2);
+        assert_eq!(page.logs[0].timestamp_unix_nano, 1_793_858_300_000_123_456);
+        assert_eq!(page.logs[0].severity, LogSeverity::Error);
+        assert_eq!(page.logs[0].service, "muobserve-collector");
+        assert_eq!(page.logs[0].message, "primary msg");
+        assert_eq!(page.logs[1].timestamp_unix_nano, 1_793_858_301_000_000_000);
+        assert_eq!(page.logs[1].severity, LogSeverity::Warn);
+        assert_eq!(page.logs[1].service, "collector-fallback");
+        assert_eq!(page.logs[1].message, "fallback body");
+
+        let subsystems_json = r#"{
+          "subsystems": [
+            {
+              "subsystem": "ci",
+              "id": "cd",
+              "effective_status": "degraded",
+              "state": "live",
+              "auto_clear_at_ms": 1794000099000,
+              "expires_at_ms": 1794000001000,
+              "updated_at_ms": 1794000000000,
+              "active_incidents": 2
+            },
+            {
+              "subsystem": null,
+              "id": "repository",
+              "effective_status": null,
+              "state": "in-maintenance",
+              "auto_clear_at_ms": null,
+              "expires_at_ms": 1794000050000,
+              "updated_at_ms": null,
+              "active_incidents": null
+            }
+          ]
+        }"#;
+        let Input::ObsSubsystemStatus(subsystems) =
+            parse_fetch(&FetchKind::ObsSubsystemStatus, subsystems_json)
+                .expect("dual-key subsystems")
+        else {
+            panic!("expected ObsSubsystemStatus");
+        };
+        assert_eq!(subsystems.len(), 2);
+        assert_eq!(
+            subsystems[0].subsystem,
+            mu_console_protocol::SubsystemId::Ci
+        );
+        assert_eq!(
+            subsystems[0].effective_status,
+            mu_console_protocol::SubsystemStatus::Degraded
+        );
+        assert_eq!(subsystems[0].auto_clear_at_ms, Some(1_794_000_099_000));
+        assert_eq!(
+            subsystems[1].subsystem,
+            mu_console_protocol::SubsystemId::Repository
+        );
+        assert_eq!(
+            subsystems[1].effective_status,
+            mu_console_protocol::SubsystemStatus::InMaintenance
+        );
+        assert_eq!(subsystems[1].auto_clear_at_ms, Some(1_794_000_050_000));
+        assert_eq!(subsystems[1].updated_at_ms, 0);
+        assert_eq!(subsystems[1].active_incidents, 0);
+
+        let canaries_json = r#"{
+          "bundles": [
+            {
+              "bundle_id": "bundle-11223344-5566",
+              "service": "mu-console",
+              "service_name": "mu-console-legacy",
+              "artifact_digest": "sha256:abcdef012345",
+              "binary_digest": "deadbeef99999999",
+              "state": "tainted",
+              "status": "healthy"
+            },
+            {
+              "bundle_id": "bundle-aabbccdd-0000",
+              "service": null,
+              "service_name": "mu-registry",
+              "artifact_digest": null,
+              "binary_digest": "1234567890abcdef",
+              "state": null,
+              "status": "healthy"
+            }
+          ]
+        }"#;
+        let Input::RegCanaries(canaries) =
+            parse_fetch(&FetchKind::RegCanaries, canaries_json).expect("dual-key canaries")
+        else {
+            panic!("expected RegCanaries");
+        };
+        assert_eq!(canaries.len(), 2);
+        assert_eq!(canaries[0].service, "mu-console");
+        assert_eq!(canaries[0].artifact_digest, "sha256:abcdef012345");
+        assert_eq!(canaries[0].state, CanaryBundleState::Tainted);
+        assert_eq!(canaries[1].service, "mu-registry");
+        assert_eq!(canaries[1].artifact_digest, "sha256:1234567890ab");
+        assert_eq!(canaries[1].state, CanaryBundleState::Promoted);
     }
 }
