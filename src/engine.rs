@@ -37,6 +37,8 @@ pub const SELECT_SETTLE_MS: u64 = 350;
 pub const LIVE_ACTIVE_JOB_POLL_MS: u64 = 2_000;
 /// Slow reconciliation poll interval (ms) for CI queue while `StreamId::Ci` SSE is open.
 pub const LIVE_SSE_RECONCILE_POLL_MS: u64 = 30_000;
+/// Periodic polling interval (ms) for non-SSE views (`WorkerNodes`, `ObsMetrics`, `ModelRunner`).
+pub const LIVE_PERIODIC_POLL_MS: u64 = 10_000;
 /// Minimum interval (ms) between `/api/auth/activity` heartbeats for timed role idle timers.
 pub const ACTIVITY_HEARTBEAT_MS: u64 = 5_000;
 /// Minimum duration (ms) an SSE connection must stay open before its backoff resets.
@@ -153,6 +155,9 @@ pub struct Engine {
     active_subview: Option<SubView>,
     last_live_poll_ms: u64,
     last_ci_reconcile_poll_ms: u64,
+    last_periodic_poll_ms: u64,
+    live_paused: bool,
+    metrics_window: String,
     last_activity_post_ms: Option<u64>,
     in_flight_gets: BTreeSet<String>,
     offline_requested: bool,
@@ -190,6 +195,9 @@ impl Engine {
             active_subview: None,
             last_live_poll_ms: 0,
             last_ci_reconcile_poll_ms: 0,
+            last_periodic_poll_ms: 0,
+            live_paused: false,
+            metrics_window: "1h".into(),
             last_activity_post_ms: None,
             in_flight_gets: BTreeSet::new(),
             offline_requested: false,
@@ -640,6 +648,53 @@ impl Engine {
                         self.fetch(FetchKind::ResumeJob(job_id), &mut fx);
                         self.fetch(FetchKind::CiQueue, &mut fx);
                     }
+                }
+            }
+            UiCommand::CancelJob { job_id, reason } => {
+                if self.require_policy(
+                    "ci:jobs.restart",
+                    &mut fx,
+                    "Policy ci:jobs.restart required to cancel jobs",
+                ) {
+                    self.store.apply(
+                        Input::JobCancelled {
+                            job_id,
+                            reason: reason.clone(),
+                        },
+                        now_ms,
+                    );
+                    if self.mode == Mode::Live {
+                        self.fetch(FetchKind::CancelJob { job_id, reason }, &mut fx);
+                        self.fetch(FetchKind::CiQueue, &mut fx);
+                    }
+                }
+            }
+            UiCommand::SetLivePaused { paused } => {
+                self.live_paused = paused;
+                self.store.apply(Input::LivePaused(paused), now_ms);
+            }
+            UiCommand::RefreshActive => {
+                if self.mode == Mode::Live && self.store.can_emit_operational_data() {
+                    if let Some(sv) = self.active_subview {
+                        let filter = self.active_obs_filter.query.clone();
+                        self.fetch_subview(sv, filter.as_deref(), &mut fx);
+                    } else {
+                        self.fetch(FetchKind::Repos, &mut fx);
+                        self.fetch(FetchKind::CiQueue, &mut fx);
+                    }
+                }
+            }
+            UiCommand::SetMetricsWindow { window } => {
+                let norm = match window.trim() {
+                    "5m" => "5m",
+                    "24h" => "24h",
+                    _ => "1h",
+                };
+                self.metrics_window = norm.to_owned();
+                self.store
+                    .apply(Input::MetricsWindow(norm.to_owned()), now_ms);
+                if self.mode == Mode::Live && self.store.can_emit_operational_data() {
+                    self.invalidate_and_fetch(FetchKind::ObsMetrics, &mut fx);
                 }
             }
             UiCommand::SelectJob { job_id } => {
@@ -1105,7 +1160,7 @@ impl Engine {
                 self.fetch(FetchKind::CiQueue, fx);
             }
             SubView::Ci(CiSubView::SandboxProfiles) => {
-                self.fetch(FetchKind::Repos, fx);
+                self.fetch(FetchKind::CiSandboxes, fx);
             }
             SubView::Cd(cd_sv) => {
                 if let Some(repo) = self
@@ -1622,6 +1677,7 @@ impl Engine {
         let path = match kind {
             FetchKind::Repos => paths::REPOS.to_owned(),
             FetchKind::ClusterNodes => paths::CLUSTER_NODES.to_owned(),
+            FetchKind::CiSandboxes => paths::CI_SANDBOXES.to_owned(),
             FetchKind::CiQueue => paths::CI_QUEUE.to_owned(),
             FetchKind::Summary(r) => paths::summary(&r.owner, &r.repo),
             FetchKind::Topology(r) => paths::topology(&r.owner, &r.repo),
@@ -1655,7 +1711,7 @@ impl Engine {
             FetchKind::ObsLogsOlder { before, limit, .. } => {
                 paths::obs_logs_page(Some(before), *limit)
             }
-            FetchKind::ObsMetrics => paths::OBS_METRICS.to_owned(),
+            FetchKind::ObsMetrics => paths::obs_metrics_window(&self.metrics_window),
             FetchKind::ObsStoreStatus => paths::OBS_STORE_STATUS.to_owned(),
             FetchKind::ObsSubsystemStatus => paths::OBS_SUBSYSTEM_STATUS.to_owned(),
             FetchKind::SetSubsystemMaintenance { subsystem, .. } => {
@@ -1721,6 +1777,9 @@ impl Engine {
             }
             FetchKind::ResumeJob(job_id) => {
                 paths::job_resume_id(&self.store.resolve_job_id_str(*job_id))
+            }
+            FetchKind::CancelJob { job_id, .. } => {
+                paths::job_cancel_id(&self.store.resolve_job_id_str(*job_id))
             }
             FetchKind::JobDetail(job_id) => {
                 paths::job_detail_id(&self.store.resolve_job_id_str(*job_id))
@@ -1953,6 +2012,7 @@ impl Engine {
                         | FetchKind::Gate(_)
                         | FetchKind::Leases
                         | FetchKind::ClusterNodes
+                        | FetchKind::CiSandboxes
                         | FetchKind::CiQueue
                         | FetchKind::AuthProfile
                         | FetchKind::AuthProfilePut { .. }
@@ -1984,6 +2044,7 @@ impl Engine {
                         | FetchKind::MrConnection
                         | FetchKind::RestartJob(_)
                         | FetchKind::ResumeJob(_)
+                        | FetchKind::CancelJob { .. }
                         | FetchKind::JobDetail(_)
                         | FetchKind::JobLog(_)
                 );
@@ -2237,11 +2298,24 @@ impl Engine {
                     }
                     if let Some((repo, job_id)) = stage_changed {
                         self.fetch(FetchKind::CiQueue, &mut fx);
-                        self.fetch(FetchKind::Summary(repo), &mut fx);
+                        self.fetch(FetchKind::Summary(repo.clone()), &mut fx);
+                        self.fetch(FetchKind::Topology(repo), &mut fx);
                         self.fetch(FetchKind::ObsProblems, &mut fx);
                         if job_id > 0 {
                             self.fetch(FetchKind::JobDetail(job_id), &mut fx);
                             self.fetch_active_job_log(job_id, &mut fx);
+                        }
+                    }
+                    if s == StreamId::Cd {
+                        if let Some(sel) = self.store.selection().cloned() {
+                            self.invalidate_and_fetch(
+                                FetchKind::CdRuns {
+                                    repo: sel.repo,
+                                    ecosystem: None,
+                                    limit: 25,
+                                },
+                                &mut fx,
+                            );
                         }
                     }
                 }
@@ -2467,6 +2541,39 @@ impl Engine {
                     }
                 }
                 if !self.out.is_hidden()
+                    && !self.live_paused
+                    && self.store.can_emit_operational_data()
+                    && now_ms
+                        >= self
+                            .last_periodic_poll_ms
+                            .saturating_add(LIVE_PERIODIC_POLL_MS)
+                {
+                    let mut periodic_polled = false;
+                    match self.active_subview {
+                        Some(SubView::Dashboard(_)) | Some(SubView::Ci(CiSubView::WorkerNodes)) => {
+                            periodic_polled = true;
+                            self.fetch(FetchKind::ClusterNodes, &mut fx);
+                        }
+                        Some(SubView::Observability(ObservabilitySubView::Metrics)) => {
+                            periodic_polled = true;
+                            self.fetch(FetchKind::ObsMetrics, &mut fx);
+                        }
+                        Some(SubView::ModelRunner(ModelRunnerSubView::RuntimeQueue)) => {
+                            periodic_polled = true;
+                            self.fetch(FetchKind::MrStatus, &mut fx);
+                        }
+                        Some(SubView::ModelRunner(ModelRunnerSubView::ConnectionVpn)) => {
+                            periodic_polled = true;
+                            self.fetch(FetchKind::MrConnection, &mut fx);
+                        }
+                        _ => {}
+                    }
+                    if periodic_polled {
+                        self.last_periodic_poll_ms = now_ms;
+                    }
+                }
+                if !self.out.is_hidden()
+                    && !self.live_paused
                     && self.store.can_emit_operational_data()
                     && now_ms
                         >= self
@@ -2642,6 +2749,7 @@ const fn is_get_fetch(kind: &FetchKind) -> bool {
     match kind {
         FetchKind::Repos
         | FetchKind::ClusterNodes
+        | FetchKind::CiSandboxes
         | FetchKind::CiQueue
         | FetchKind::Summary(_)
         | FetchKind::Topology(_)
@@ -2703,7 +2811,8 @@ const fn is_get_fetch(kind: &FetchKind) -> bool {
         | FetchKind::AuthCreateInvite { .. }
         | FetchKind::AuthRevokeInvite(_)
         | FetchKind::RestartJob(_)
-        | FetchKind::ResumeJob(_) => false,
+        | FetchKind::ResumeJob(_)
+        | FetchKind::CancelJob { .. } => false,
     }
 }
 
@@ -2763,11 +2872,14 @@ fn can_fetch_for_auth(
             auth_has_policy(auth, "ci:queue.read") || auth_has_policy(auth, "ci:jobs.read")
         }
         FetchKind::ClusterNodes => auth_has_policy(auth, "ci:nodes.read"),
+        FetchKind::CiSandboxes => auth_has_policy(auth, "ci:sandboxes.read"),
         FetchKind::JobDetail(_) => auth_has_policy(auth, "ci:jobs.read"),
         FetchKind::JobLog(_) => {
             auth_has_policy(auth, "ci:jobs.logs.read") || auth_has_policy(auth, "obs:logs.read")
         }
-        FetchKind::RestartJob(_) => auth_has_policy(auth, "ci:jobs.restart"),
+        FetchKind::RestartJob(_) | FetchKind::CancelJob { .. } => {
+            auth_has_policy(auth, "ci:jobs.restart")
+        }
         FetchKind::ResumeJob(_) => auth_has_policy(auth, "ci:jobs.resume"),
         FetchKind::CdRuns { .. } => auth_has_policy(auth, "cd:runs.read"),
         FetchKind::AllDeployments

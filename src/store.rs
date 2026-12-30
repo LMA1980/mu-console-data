@@ -21,22 +21,22 @@ use mu_console_protocol::dto::{
     TopologyDto, TraceDto, UserPreferencesDto, UserProfileDto, Visibility,
 };
 use mu_console_protocol::{
-    format_ansi_log_lines, format_job_id, format_log_for_auth, sanitize_public_log,
-    AccessibilityPrefs, Area, AreaBadges, AuthState, AuthStatus, Branch, CadDfmScorecard,
-    CanaryBundle, CanaryBundleState, CasHealth, CdLease, CdScore, CiJobStage, CiJobSummary,
-    ConformalStageInterval, ConsoleSkin, CrtFont, DataSource, DataStoreHealth, DeploymentGate,
-    DeploymentSummary, DialogModel, FabricNode, FadeReason, GateOutcome, GateTest,
-    HardwareMetricSeries, InviteCreatedOnceDialogModel, LogSeverity, MediaProvenanceBadge,
-    ModelRunnerView, ObsLogWindowMeta, ObserveView, OtelLogEntry, PackageEcosystem, ParentRef,
-    PasskeyEnrollmentGateModel, PrState, PrefetchStatus, ProblemCategory, PurePathTrace,
-    PushRunSummary, QoeScorecard, RegistryPackage, RegistryView, RepoId, RepoScore, RepoStatus,
-    RepoTopology, RoleActivationDto, RoleBadgeView, RoleLeaseView, RollbackReason,
-    SandboxProfileSummary, Selection, SessionRoleDescriptor, SidingPhase, SloProblem, Slot,
-    SmartscapeEdge, SmartscapeLayer, SmartscapeNode, StageState, Station, SubmoduleRef, TestState,
-    TraceSpan, Train, ViewModel, DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS, DEFAULT_MAX_JOB_LOG_LINES,
-    POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ, POLICY_CI_UNREDACTED_READ,
-    POLICY_MR_UNREDACTED_READ, POLICY_OBS_UNREDACTED_READ, POLICY_REG_UNREDACTED_READ,
-    POLICY_SYSTEM_UNREDACTED_READ,
+    assign_stage_waves, format_ansi_log_lines, format_ansi_log_styled_lines, format_job_id,
+    format_log_for_auth, sanitize_public_log, AccessibilityPrefs, Area, AreaBadges, AuthState,
+    AuthStatus, Branch, CadDfmScorecard, CanaryBundle, CanaryBundleState, CasHealth, CdLease,
+    CdScore, CiJobStage, CiJobSummary, CiQueueStats, ConformalStageInterval, ConsoleSkin, CrtFont,
+    DataSource, DataStoreHealth, DeploymentGate, DeploymentSummary, DialogModel, FabricNode,
+    FadeReason, GateOutcome, GateTest, HardwareMetricSeries, InviteCreatedOnceDialogModel,
+    LogSeverity, LogTone, MediaProvenanceBadge, ModelRunnerView, ObsLogWindowMeta, ObserveView,
+    OtelLogEntry, PackageEcosystem, ParentRef, PasskeyEnrollmentGateModel, PrState, PrefetchStatus,
+    ProblemCategory, PurePathTrace, PushRunSummary, QoeScorecard, RegistryPackage, RegistryView,
+    RepoId, RepoScore, RepoStatus, RepoTopology, RoleActivationDto, RoleBadgeView, RoleLeaseView,
+    RollbackReason, SandboxProfileSummary, Selection, SessionRoleDescriptor, SidingPhase,
+    SloProblem, Slot, SmartscapeEdge, SmartscapeLayer, SmartscapeNode, StageState, Station,
+    SubmoduleRef, TestState, TraceSpan, Train, ViewModel, DEFAULT_MAX_ACTIVE_ROLES_HEADER_CHARS,
+    DEFAULT_MAX_JOB_LOG_LINES, POLICY_AB_UNREDACTED_READ, POLICY_CD_UNREDACTED_READ,
+    POLICY_CI_UNREDACTED_READ, POLICY_MR_UNREDACTED_READ, POLICY_OBS_UNREDACTED_READ,
+    POLICY_REG_UNREDACTED_READ, POLICY_SYSTEM_UNREDACTED_READ,
 };
 
 use crate::api::ObsLogsPageDto;
@@ -164,6 +164,15 @@ pub enum Input {
     JobRestarted(u64),
     /// Operator resumed a CI job (`POST /api/jobs/{job_id}/resume`).
     JobResumed(u64),
+    /// Operator cancelled a CI job (`POST /api/jobs/{job_id}/cancel`).
+    JobCancelled {
+        job_id: u64,
+        reason: Option<String>,
+    },
+    /// Operator paused or resumed live polling updates.
+    LivePaused(bool),
+    /// Active time window for `OBS > Metrics`.
+    MetricsWindow(String),
     /// Structured job detail & per-stage statuses (`GET /api/jobs/{job_id}`).
     JobDetail(CiQueueJobRecordDto),
     /// Sanitized raw build log lines (`GET /api/jobs/{job_id}/log`).
@@ -260,8 +269,14 @@ pub struct Store {
     live_smartscape_nodes: Vec<SmartscapeNode>,
     live_smartscape_edges: Vec<SmartscapeEdge>,
     ci_jobs: Vec<CiJobSummary>,
+    ci_queue_stats: CiQueueStats,
+    live_paused: bool,
+    last_synced_epoch_ms: u64,
+    metrics_window: String,
     job_id_strings: BTreeMap<u64, String>,
     job_logs: BTreeMap<u64, Vec<String>>,
+    job_log_tones: BTreeMap<u64, Vec<LogTone>>,
+    job_log_totals: BTreeMap<u64, u32>,
     selection: Option<Selection>,
     auth: AuthState,
     max_active_roles_header_chars: u32,
@@ -522,6 +537,7 @@ fn default_sandboxes() -> Vec<SandboxProfileSummary> {
             max_slots: 1,
             thread_budget: 6,
             hardware_target: "worker-riscv64 (X100/A100)".into(),
+            ..SandboxProfileSummary::default()
         },
         SandboxProfileSummary {
             profile_name: "KernelSandbox::k3-a100-bench".into(),
@@ -530,6 +546,7 @@ fn default_sandboxes() -> Vec<SandboxProfileSummary> {
             max_slots: 1,
             thread_budget: 6,
             hardware_target: "SpacemiT K3 Cluster 1 A100 (VLEN=1024)".into(),
+            ..SandboxProfileSummary::default()
         },
         SandboxProfileSummary {
             profile_name: "HypervisorSandbox::cd-it-gate".into(),
@@ -538,6 +555,7 @@ fn default_sandboxes() -> Vec<SandboxProfileSummary> {
             max_slots: 1,
             thread_budget: 2,
             hardware_target: "node-a / node-b (VT-x / KVM)".into(),
+            ..SandboxProfileSummary::default()
         },
     ]
 }
@@ -4209,13 +4227,63 @@ impl Store {
                 }
                 true
             }
+            Input::JobCancelled { job_id, reason } => {
+                let reason_text = reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Cancelled by operator");
+                if let Some(j) = self.ci_jobs.iter_mut().find(|j| j.job_id == job_id) {
+                    j.queue_state = "Skipped".into();
+                    for st in &mut j.stages {
+                        if matches!(st.state, StageState::Pending | StageState::Running) {
+                            st.state = StageState::Skipped;
+                            st.error = Some(reason_text.to_owned());
+                        }
+                    }
+                    self.refresh_live_problems();
+                    true
+                } else {
+                    false
+                }
+            }
+            Input::LivePaused(paused) => {
+                if self.live_paused == paused {
+                    false
+                } else {
+                    self.live_paused = paused;
+                    true
+                }
+            }
+            Input::MetricsWindow(window) => {
+                let norm = match window.trim() {
+                    "5m" => "5m",
+                    "24h" => "24h",
+                    _ => "1h",
+                };
+                if self.metrics_window == norm {
+                    false
+                } else {
+                    self.metrics_window = norm.to_owned();
+                    true
+                }
+            }
             Input::JobLogRaw { job_id, raw } => {
                 self.loaded = true;
                 let unredacted = self.auth.has_unredacted_read(POLICY_CI_UNREDACTED_READ);
-                let normalized = format_ansi_log_lines(&raw, DEFAULT_MAX_JOB_LOG_LINES, unredacted);
-                self.job_logs.insert(job_id, normalized.clone());
+                let total_non_empty = raw.lines().filter(|l| !l.trim().is_empty()).count();
+                let total = u32::try_from(total_non_empty).unwrap_or(u32::MAX);
+                let styled =
+                    format_ansi_log_styled_lines(&raw, DEFAULT_MAX_JOB_LOG_LINES, unredacted);
+                let lines: Vec<String> = styled.iter().map(|s| s.text.clone()).collect();
+                let tones: Vec<LogTone> = styled.iter().map(|s| s.tone).collect();
+                self.job_logs.insert(job_id, lines.clone());
+                self.job_log_tones.insert(job_id, tones.clone());
+                self.job_log_totals.insert(job_id, total);
                 if let Some(j) = self.ci_jobs.iter_mut().find(|j| j.job_id == job_id) {
-                    j.raw_log_lines = normalized;
+                    j.raw_log_lines = lines;
+                    j.raw_log_tones = tones;
+                    j.total_log_lines = total;
                 }
                 true
             }
@@ -4235,6 +4303,9 @@ impl Store {
                 }
             }
         };
+        if changed && now_ms > 0 && self.loaded {
+            self.last_synced_epoch_ms = now_ms;
+        }
         self.dirty |= changed;
         changed
     }
@@ -4279,6 +4350,9 @@ impl Store {
         }
         if self.tick_role_leases(now_ms) {
             changed = true;
+        }
+        if changed && now_ms > 0 && self.loaded {
+            self.last_synced_epoch_ms = now_ms;
         }
         self.dirty |= changed;
         changed
@@ -4332,6 +4406,7 @@ impl Store {
                 submodules,
                 parents,
                 cd,
+                ..RepoScore::new(id.clone())
             };
             next.insert(id, score);
         }
@@ -4364,7 +4439,7 @@ impl Store {
             .ref_name
             .trim_start_matches("refs/heads/")
             .to_owned();
-        let stages: Vec<CiJobStage> = rec
+        let mut stages: Vec<CiJobStage> = rec
             .stages
             .iter()
             .map(|st| {
@@ -4380,20 +4455,36 @@ impl Store {
                     assigned_node: st
                         .assigned_node
                         .as_deref()
+                        .or(st.status.details.node_id.as_deref())
                         .map(|n| format_log_for_auth(n, &self.auth, POLICY_CI_UNREDACTED_READ)),
                     threads: st.threads,
                     state,
                     duration_secs: st.status.details.duration_secs,
                     exit_code: st.status.details.exit_code,
                     skip_reason: st.effective_skip_reason().cloned(),
+                    depends_on: st.depends_on.clone(),
+                    exclusive: st.exclusive,
+                    pid: st.status.details.pid,
+                    toolchain: st.toolchain.clone(),
+                    wave: 0,
+                    error: st
+                        .status
+                        .details
+                        .error
+                        .as_deref()
+                        .or(st.status.details.reason.as_deref())
+                        .map(|e| format_log_for_auth(e, &self.auth, POLICY_CI_UNREDACTED_READ)),
                 }
             })
             .collect();
+        assign_stage_waves(&mut stages);
         let top_failed = rec.status.state.eq_ignore_ascii_case("failed")
             || (rec.status.state.eq_ignore_ascii_case("completed")
                 && rec.status.details.exit_code != 0);
         let top_running = rec.status.state.eq_ignore_ascii_case("running");
         let top_queued = rec.status.state.eq_ignore_ascii_case("queued");
+        let top_skipped = rec.status.state.eq_ignore_ascii_case("skipped")
+            || rec.status.state.eq_ignore_ascii_case("cancelled");
         let any_failed = top_failed || stages.iter().any(|s| s.state == StageState::Failed);
         let any_running = top_running || stages.iter().any(|s| s.state == StageState::Running);
         let all_passed = !stages.is_empty() && stages.iter().all(|s| s.state == StageState::Passed);
@@ -4402,6 +4493,7 @@ impl Store {
         let queue_state = match queue_state_hint {
             Some("Active") => "Active".into(),
             Some("Queued") => "Queued".into(),
+            _ if top_skipped => "Skipped".into(),
             _ if any_failed => "Failed".into(),
             _ if any_running => "Active".into(),
             _ if top_queued => "Queued".into(),
@@ -4429,6 +4521,12 @@ impl Store {
                 )
             });
         let raw_log_lines = self.job_logs.get(&job_id).cloned().unwrap_or_default();
+        let raw_log_tones = self.job_log_tones.get(&job_id).cloned().unwrap_or_default();
+        let total_log_lines = self
+            .job_log_totals
+            .get(&job_id)
+            .copied()
+            .unwrap_or_else(|| u32::try_from(raw_log_lines.len()).unwrap_or(u32::MAX));
         Some(CiJobSummary {
             job_id,
             job_id_str,
@@ -4438,6 +4536,9 @@ impl Store {
             queue_state,
             elapsed_secs,
             wait_secs: rec.wait_secs,
+            queue_position: rec.position,
+            sender: rec.job.sender,
+            event_type: rec.job.event_type,
             quality_score,
             coverage_bp,
             tests_passed,
@@ -4445,6 +4546,8 @@ impl Store {
             benchmark_summary,
             stages,
             raw_log_lines,
+            raw_log_tones,
+            total_log_lines,
         })
     }
 
@@ -4588,6 +4691,9 @@ impl Store {
     fn apply_ci_queue(&mut self, dto: CiQueueDto) -> bool {
         self.loaded = true;
         self.ensure_aux_defaults();
+        let queue_depth = dto.queue_depth;
+        let concurrency = dto.concurrency;
+        let dto_stats = dto.stats;
         let tagged_jobs: Vec<(&str, CiQueueJobRecordDto)> = dto
             .active_jobs
             .into_iter()
@@ -4602,9 +4708,8 @@ impl Store {
                     .into_iter()
                     .map(|r| ("Completed", r.into_unwrapped())),
             )
-            .take(24)
             .collect();
-        if tagged_jobs.is_empty() {
+        if tagged_jobs.is_empty() && dto_stats.total_jobs == 0 {
             return false;
         }
         if self.source == DataSource::Live {
@@ -4626,6 +4731,8 @@ impl Store {
                     }
                     if summary.raw_log_lines.is_empty() && !prev.raw_log_lines.is_empty() {
                         summary.raw_log_lines.clone_from(&prev.raw_log_lines);
+                        summary.raw_log_tones.clone_from(&prev.raw_log_tones);
+                        summary.total_log_lines = prev.total_log_lines;
                     }
                 }
                 if !next_jobs
@@ -4639,6 +4746,31 @@ impl Store {
                 live_traces.push(self.build_ci_trace_and_log(&rec, q_hint, job_idx));
             }
         }
+        let mut computed = CiQueueStats {
+            queue_depth,
+            concurrency,
+            total_jobs: dto_stats.total_jobs,
+            running_jobs: dto_stats.running_jobs,
+            queued_jobs: dto_stats.queued_jobs,
+            completed_jobs: dto_stats.completed_jobs,
+            failed_jobs: dto_stats.failed_jobs,
+            skipped_jobs: dto_stats.skipped_jobs,
+            superseded_jobs: dto_stats.superseded_jobs,
+        };
+        if computed.total_jobs == 0 && !next_jobs.is_empty() {
+            computed.total_jobs = u32::try_from(next_jobs.len()).unwrap_or(u32::MAX);
+            for j in &next_jobs {
+                match j.queue_state.as_str() {
+                    "Active" => computed.running_jobs += 1,
+                    "Queued" => computed.queued_jobs += 1,
+                    "Passed" => computed.completed_jobs += 1,
+                    "Failed" => computed.failed_jobs += 1,
+                    "Skipped" => computed.skipped_jobs += 1,
+                    _ => {}
+                }
+            }
+        }
+        self.ci_queue_stats = computed;
         self.ci_jobs = next_jobs;
         if matches!(self.source, DataSource::Scenario(_)) {
             if let Some(first_tr) = live_traces.first() {
@@ -5434,6 +5566,24 @@ impl Store {
         r.coverage_bp = pct_to_bp(s.coverage);
         r.bench_delta_bp = signed_pct_to_bp(s.bench_delta);
         r.latest_job_id = s.latest_job_id.or(r.latest_job_id);
+        let hist: Vec<u32> = if !s.recent_scores.is_empty() {
+            s.recent_scores.iter().map(|v| (*v).min(100)).collect()
+        } else {
+            s.history.iter().map(|h| h.score.min(100)).collect()
+        };
+        if !hist.is_empty() {
+            r.history_scores = hist;
+        }
+        r.tests_passed = s.tests_passed;
+        r.tests_total = s.tests_total;
+        r.clippy_warnings = s.clippy_warnings;
+        r.advisories_count = s.advisories_count;
+        if let Some(ref b) = s.bench_summary {
+            r.bench_summary = b.clone();
+        }
+        if let Some(ref g) = s.letter_grade {
+            r.letter_grade = g.clone();
+        }
         if !subs.is_empty() {
             r.submodules.clone_from(&subs);
         }
@@ -5563,6 +5713,7 @@ impl Store {
                             },
                             exit_code: i32::from(state == StageState::Failed),
                             skip_reason: None,
+                            ..CiJobStage::default()
                         }
                     })
                     .collect();
@@ -5596,6 +5747,13 @@ impl Store {
                     benchmark_summary: String::new(),
                     stages,
                     raw_log_lines: self.job_logs.get(&tr.job_id).cloned().unwrap_or_default(),
+                    raw_log_tones: self
+                        .job_log_tones
+                        .get(&tr.job_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    total_log_lines: self.job_log_totals.get(&tr.job_id).copied().unwrap_or(0),
+                    ..CiJobSummary::default()
                 });
             }
             trains.push(tr);
@@ -5889,6 +6047,7 @@ impl Store {
                     duration_secs: 0,
                     exit_code: i32::from(e.state == StageState::Failed),
                     skip_reason: None,
+                    ..CiJobStage::default()
                 });
             }
             if j.stages.iter().any(|s| s.state == StageState::Failed) {
@@ -6507,6 +6666,14 @@ impl Store {
             user_profile: self.user_profile.clone(),
             active_dialog: self.active_dialog.clone(),
             ci_jobs: self.ci_jobs.clone(),
+            ci_queue_stats: self.ci_queue_stats.clone(),
+            live_paused: self.live_paused,
+            last_synced_epoch_ms: self.last_synced_epoch_ms,
+            metrics_window: if self.metrics_window.is_empty() {
+                "1h".into()
+            } else {
+                self.metrics_window.clone()
+            },
             subsystem_health: self.subsystem_health.clone(),
             cd_runs: self.cd_runs.clone(),
             model_runner: self.model_runner.clone(),
