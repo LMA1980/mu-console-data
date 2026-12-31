@@ -1353,12 +1353,22 @@ impl Store {
         }
         if ci_changed {
             invalidated |= clear_map_if(&mut self.job_logs);
+            invalidated |= clear_map_if(&mut self.job_log_tones);
+            invalidated |= clear_map_if(&mut self.job_log_totals);
             for j in &mut self.ci_jobs {
                 invalidated |= clear_vec_if(&mut j.raw_log_lines);
+                invalidated |= clear_vec_if(&mut j.raw_log_tones);
+                if j.total_log_lines != 0 {
+                    j.total_log_lines = 0;
+                    invalidated = true;
+                }
             }
-            // Clear cached nodes and topologies on both elevation and expiry/lock:
-            // WASM32 lacks MU_REDACT_HOSTNAMES, so authoritative node IDs must be re-fetched.
+            // Clear cached nodes, live sandboxes, and topologies on both elevation and expiry/lock:
+            // WASM32 lacks MU_REDACT_HOSTNAMES and /api/sandboxes conditionally emits host paths.
             invalidated |= clear_map_if(&mut self.nodes);
+            if self.source == DataSource::Live {
+                invalidated |= clear_vec_if(&mut self.sandboxes);
+            }
             invalidated |= clear_map_if(&mut self.topologies);
             if self.source == DataSource::Live {
                 let before_smartscape = self.observe.smartscape_nodes.len();
@@ -1836,6 +1846,10 @@ impl Store {
                 || self.registry != RegistryView::default()
                 || self.observe != ObserveView::default()
                 || !self.ci_jobs.is_empty()
+                || self.ci_queue_stats != CiQueueStats::default()
+                || !self.job_log_tones.is_empty()
+                || !self.job_log_totals.is_empty()
+                || self.last_synced_epoch_ms != 0
                 || self.subsystem_health != SubsystemHealthSummary::default()
                 || !self.cd_runs.is_empty()
                 || self.model_runner != ModelRunnerView::default()
@@ -1868,8 +1882,12 @@ impl Store {
             self.live_smartscape_nodes.clear();
             self.live_smartscape_edges.clear();
             self.ci_jobs.clear();
+            self.ci_queue_stats = CiQueueStats::default();
+            self.last_synced_epoch_ms = 0;
             self.job_id_strings.clear();
             self.job_logs.clear();
+            self.job_log_tones.clear();
+            self.job_log_totals.clear();
             self.subsystem_health = SubsystemHealthSummary::default();
             self.cd_runs.clear();
             self.model_runner = ModelRunnerView::default();
@@ -1931,10 +1949,13 @@ impl Store {
             scrubbed |= clear_map_if(&mut self.repos);
             scrubbed |= clear_map_if(&mut self.topologies);
             scrubbed |= clear_vec_if(&mut self.ci_jobs);
+            scrubbed |= reset_default_if(&mut self.ci_queue_stats);
             scrubbed |= clear_map_if(&mut self.job_id_strings);
             scrubbed |= clear_map_if(&mut self.nodes);
             scrubbed |= clear_vec_if(&mut self.sandboxes);
             scrubbed |= clear_map_if(&mut self.job_logs);
+            scrubbed |= clear_map_if(&mut self.job_log_tones);
+            scrubbed |= clear_map_if(&mut self.job_log_totals);
         } else {
             let before_repos = self.repos.len();
             self.repos.retain(|_, r| match r.visibility {
@@ -1950,12 +1971,22 @@ impl Store {
             }
             if !can_jobs {
                 scrubbed |= clear_vec_if(&mut self.ci_jobs);
+                scrubbed |= reset_default_if(&mut self.ci_queue_stats);
                 scrubbed |= clear_map_if(&mut self.job_id_strings);
                 scrubbed |= clear_map_if(&mut self.job_logs);
+                scrubbed |= clear_map_if(&mut self.job_log_tones);
+                scrubbed |= clear_map_if(&mut self.job_log_totals);
             } else if !can_job_logs {
                 scrubbed |= clear_map_if(&mut self.job_logs);
+                scrubbed |= clear_map_if(&mut self.job_log_tones);
+                scrubbed |= clear_map_if(&mut self.job_log_totals);
                 for j in &mut self.ci_jobs {
                     scrubbed |= clear_vec_if(&mut j.raw_log_lines);
+                    scrubbed |= clear_vec_if(&mut j.raw_log_tones);
+                    if j.total_log_lines != 0 {
+                        j.total_log_lines = 0;
+                        scrubbed = true;
+                    }
                 }
             }
         }
@@ -4234,7 +4265,25 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Cancelled by operator");
                 if let Some(j) = self.ci_jobs.iter_mut().find(|j| j.job_id == job_id) {
+                    let prev_state = j.queue_state.clone();
                     j.queue_state = "Skipped".into();
+                    match prev_state.as_str() {
+                        "Active" => {
+                            self.ci_queue_stats.running_jobs =
+                                self.ci_queue_stats.running_jobs.saturating_sub(1);
+                            self.ci_queue_stats.skipped_jobs =
+                                self.ci_queue_stats.skipped_jobs.saturating_add(1);
+                        }
+                        "Queued" => {
+                            self.ci_queue_stats.queued_jobs =
+                                self.ci_queue_stats.queued_jobs.saturating_sub(1);
+                            self.ci_queue_stats.queue_depth =
+                                self.ci_queue_stats.queue_depth.saturating_sub(1);
+                            self.ci_queue_stats.skipped_jobs =
+                                self.ci_queue_stats.skipped_jobs.saturating_add(1);
+                        }
+                        _ => {}
+                    }
                     for st in &mut j.stages {
                         if matches!(st.state, StageState::Pending | StageState::Running) {
                             st.state = StageState::Skipped;
@@ -4763,7 +4812,7 @@ impl Store {
                 match j.queue_state.as_str() {
                     "Active" => computed.running_jobs += 1,
                     "Queued" => computed.queued_jobs += 1,
-                    "Passed" => computed.completed_jobs += 1,
+                    "Passed" | "Completed" => computed.completed_jobs += 1,
                     "Failed" => computed.failed_jobs += 1,
                     "Skipped" => computed.skipped_jobs += 1,
                     _ => {}
@@ -6847,6 +6896,7 @@ fn sanitize_view_for_auth(v: &mut ViewModel, auth: &AuthState) -> bool {
         scrubbed |= clear_vec_if(&mut v.repos);
         scrubbed |= clear_opt_if(&mut v.topology);
         scrubbed |= clear_vec_if(&mut v.ci_jobs);
+        scrubbed |= reset_default_if(&mut v.ci_queue_stats);
         scrubbed |= clear_vec_if(&mut v.nodes);
         scrubbed |= clear_vec_if(&mut v.sandboxes);
     } else {
@@ -6864,11 +6914,17 @@ fn sanitize_view_for_auth(v: &mut ViewModel, auth: &AuthState) -> bool {
         }
         if !auth_has_policy(auth, "ci:jobs.read") && !auth_has_policy(auth, "ci:queue.read") {
             scrubbed |= clear_vec_if(&mut v.ci_jobs);
+            scrubbed |= reset_default_if(&mut v.ci_queue_stats);
         } else if !auth_has_policy(auth, "ci:jobs.logs.read")
             && !auth_has_policy(auth, "obs:logs.read")
         {
             for j in &mut v.ci_jobs {
                 scrubbed |= clear_vec_if(&mut j.raw_log_lines);
+                scrubbed |= clear_vec_if(&mut j.raw_log_tones);
+                if j.total_log_lines != 0 {
+                    j.total_log_lines = 0;
+                    scrubbed = true;
+                }
             }
         }
     }

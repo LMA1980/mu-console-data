@@ -667,22 +667,20 @@ impl Engine {
                         self.fetch(FetchKind::CancelJob { job_id, reason }, &mut fx);
                         self.fetch(FetchKind::CiQueue, &mut fx);
                     }
+                    self.flush_view_if_ready(now_ms, &mut fx);
                 }
             }
             UiCommand::SetLivePaused { paused } => {
+                let was_paused = self.live_paused;
                 self.live_paused = paused;
                 self.store.apply(Input::LivePaused(paused), now_ms);
+                if was_paused && !paused {
+                    self.refresh_active_live(&mut fx);
+                }
+                self.flush_view_if_ready(now_ms, &mut fx);
             }
             UiCommand::RefreshActive => {
-                if self.mode == Mode::Live && self.store.can_emit_operational_data() {
-                    if let Some(sv) = self.active_subview {
-                        let filter = self.active_obs_filter.query.clone();
-                        self.fetch_subview(sv, filter.as_deref(), &mut fx);
-                    } else {
-                        self.fetch(FetchKind::Repos, &mut fx);
-                        self.fetch(FetchKind::CiQueue, &mut fx);
-                    }
-                }
+                self.refresh_active_live(&mut fx);
             }
             UiCommand::SetMetricsWindow { window } => {
                 let norm = match window.trim() {
@@ -696,6 +694,7 @@ impl Engine {
                 if self.mode == Mode::Live && self.store.can_emit_operational_data() {
                     self.invalidate_and_fetch(FetchKind::ObsMetrics, &mut fx);
                 }
+                self.flush_view_if_ready(now_ms, &mut fx);
             }
             UiCommand::SelectJob { job_id } => {
                 if job_id > 0 {
@@ -1487,6 +1486,19 @@ impl Engine {
         self.update_conn(now_ms, fx);
     }
 
+    fn refresh_active_live(&mut self, fx: &mut Vec<Effect>) {
+        if self.mode == Mode::Live && self.store.can_emit_operational_data() {
+            self.in_flight_gets.clear();
+            if let Some(sv) = self.active_subview {
+                let filter = self.active_obs_filter.query.clone();
+                self.fetch_subview(sv, filter.as_deref(), fx);
+            } else {
+                self.fetch(FetchKind::Repos, fx);
+                self.fetch(FetchKind::CiQueue, fx);
+            }
+        }
+    }
+
     fn push_unique_fetch(&mut self, kind: FetchKind, fx: &mut Vec<Effect>) {
         if !fx
             .iter()
@@ -1544,6 +1556,7 @@ impl Engine {
             self.asked_job_details.clear();
             self.fallback_job_logs.clear();
             self.push_unique_fetch(FetchKind::ClusterNodes, fx);
+            self.push_unique_fetch(FetchKind::CiSandboxes, fx);
             if let Some(topo_repo) = self.store.topology_repo() {
                 self.push_unique_fetch(FetchKind::Topology(topo_repo), fx);
             }
@@ -2268,6 +2281,9 @@ impl Engine {
         let events = st.parser.feed(chunk);
         let retry = st.parser.retry_ms();
         st.backoff.set_server_retry(retry);
+        if self.live_paused {
+            return fx;
+        }
         for ev in events {
             match parse_event(s, &ev.event, &ev.data) {
                 Ok(Some(input)) => {
