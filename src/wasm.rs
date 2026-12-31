@@ -218,6 +218,14 @@ fn build_fetch_request(kind: &FetchKind, url: &str) -> Result<Request, JsValue> 
             let payload = serde_json::json!({ "job_id": job_id }).to_string();
             json_request("POST", url, Some(&payload))
         }
+        FetchKind::CancelJob { job_id, reason } => {
+            let payload = serde_json::json!({
+                "job_id": job_id,
+                "reason": reason.as_deref().unwrap_or("Cancelled by operator"),
+            })
+            .to_string();
+            json_request("POST", url, Some(&payload))
+        }
         FetchKind::AbRollback { note, .. } => {
             let payload = serialize_json_or_err(&AbRollbackRequestDto { note: note.clone() })?;
             json_request("POST", url, Some(&payload))

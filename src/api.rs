@@ -13,7 +13,9 @@ use mu_console_protocol::dto::{
     SmartscapeDto, StoreStatusDto, SubsystemId, SubsystemStatus, SubsystemStatusEntryDto,
     TaintedDigestDto, TaintedDto, TopologyDto, TraceDto, UserProfileDto,
 };
-use mu_console_protocol::{CanaryBundleState, CdLease, ConsoleSkin, CrtFont, LogSeverity, RepoId};
+use mu_console_protocol::{
+    CanaryBundleState, CdLease, ConsoleSkin, CrtFont, LogSeverity, RepoId, SandboxProfileSummary,
+};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -25,6 +27,7 @@ use crate::store::Input;
 pub enum FetchKind {
     Repos,
     ClusterNodes,
+    CiSandboxes,
     CiQueue,
     Summary(RepoId),
     Topology(RepoId),
@@ -133,6 +136,10 @@ pub enum FetchKind {
     AuthRevokeInvite(String),
     RestartJob(u64),
     ResumeJob(u64),
+    CancelJob {
+        job_id: u64,
+        reason: Option<String>,
+    },
     JobDetail(u64),
     JobLog(u64),
 }
@@ -235,6 +242,16 @@ enum JobsEnvelope {
     Envelope {
         #[serde(default, deserialize_with = "null_default")]
         jobs: Vec<CiQueueJobRecordDto>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CiSandboxesEnvelope {
+    List(Vec<SandboxProfileSummary>),
+    Envelope {
+        #[serde(default, deserialize_with = "null_default")]
+        sandboxes: Vec<SandboxProfileSummary>,
     },
 }
 
@@ -1055,6 +1072,17 @@ pub fn parse_fetch(kind: &FetchKind, body: &str) -> Result<Input, String> {
         | FetchKind::AuthLockRoles => Input::AuthSession(parse_auth_session(body.as_bytes())?),
         FetchKind::RestartJob(job_id) => Input::JobRestarted(*job_id),
         FetchKind::ResumeJob(job_id) => Input::JobResumed(*job_id),
+        FetchKind::CancelJob { job_id, reason } => Input::JobCancelled {
+            job_id: *job_id,
+            reason: reason.clone(),
+        },
+        FetchKind::CiSandboxes => {
+            let list = match json::<CiSandboxesEnvelope>(body)? {
+                CiSandboxesEnvelope::List(v) => v,
+                CiSandboxesEnvelope::Envelope { sandboxes } => sandboxes,
+            };
+            Input::Sandboxes(list)
+        }
         FetchKind::JobDetail(_) => {
             Input::JobDetail(json::<CiQueueJobRecordDto>(body)?.into_unwrapped())
         }

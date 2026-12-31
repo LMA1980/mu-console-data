@@ -560,6 +560,7 @@ fn engine_handles_unknown_scenarios_routes_and_wire_errors() {
             }),
             branch: None,
             job: None,
+            job_str: None,
             trace_id: None,
             filter: None,
         }),
@@ -4457,6 +4458,7 @@ fn preferred_repo_hint_validation_deferred_private_and_repos_changed_reconciliat
             submodule: None,
             branch: None,
             job: None,
+            job_str: None,
             trace_id: None,
             filter: None,
         }),
@@ -5970,5 +5972,668 @@ fn sse_open_suppresses_2s_queue_and_logs_polling_and_scopes_job_polling_to_queue
             kind: FetchKind::CiQueue,
             ..
         }
+    )));
+}
+
+#[test]
+fn ci_queue_hydrates_more_than_24_jobs_computes_stats_and_assigns_dag_waves() {
+    let mut eng = Engine::new(960);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    resolve_operator_session(&mut eng, 5);
+    eng.on_fetch(&FetchKind::Repos, Ok(REPOS.into()), 10);
+
+    // Build 30 jobs (> previous 24-job truncation cap) with a 3-wave DAG on the first active job.
+    let mut recent = Vec::new();
+    for i in 0..27u32 {
+        let state = if i % 3 == 0 {
+            "failed"
+        } else if i % 3 == 1 {
+            "skipped"
+        } else {
+            "passed"
+        };
+        recent.push(serde_json::json!({
+            "job": {
+                "id": format!("job-1798600{:03}-abcdef{:02x}", i, i),
+                "repo_name": "LMA1980/engine",
+                "ref_name": "refs/heads/main",
+                "commit_sha": format!("abc{:04x}", i)
+            },
+            "status": {
+                "state": state,
+                "details": { "exit_code": i32::from(state == "failed"), "duration_secs": 10 + i }
+            },
+            "stages": []
+        }));
+    }
+    let fallback_queue = serde_json::json!({
+        "queue_depth": 1,
+        "concurrency": 2,
+        "active_jobs": [{
+            "job": {
+                "id": "job-1798605644-bddf6fa2",
+                "repo_name": "LMA1980/engine",
+                "ref_name": "refs/heads/feat/dag",
+                "commit_sha": "bddf6fa2",
+                "sender": "dev",
+                "event_type": "pull_request"
+            },
+            "status": { "state": "running", "details": { "duration_secs": 12 } },
+            "stages": [
+                {
+                    "id": "fmt-check",
+                    "name": "FMT",
+                    "status": { "state": "passed", "details": { "duration_secs": 2 } }
+                },
+                {
+                    "id": "clippy-check",
+                    "name": "CLIPPY",
+                    "depends_on": ["fmt-check"],
+                    "status": { "state": "running", "details": { "duration_secs": 10 } }
+                },
+                {
+                    "id": "test-check",
+                    "name": "TEST",
+                    "depends_on": ["clippy-check"],
+                    "status": { "state": "pending", "details": {} }
+                }
+            ]
+        }],
+        "queued_jobs": [{
+            "job": {
+                "id": "job-1798605645-00000001",
+                "repo_name": "LMA1980/engine",
+                "ref_name": "refs/heads/feat/queued",
+                "commit_sha": "00000001"
+            },
+            "position": 1,
+            "wait_secs": 15,
+            "status": { "state": "queued", "details": {} },
+            "stages": []
+        }],
+        "recent_jobs": recent
+    });
+    eng.on_fetch(&FetchKind::CiQueue, Ok(fallback_queue.to_string()), 20);
+
+    let view = eng.store().view();
+    assert_eq!(view.ci_jobs.len(), 29);
+    assert_eq!(view.ci_queue_stats.queue_depth, 1);
+    assert_eq!(view.ci_queue_stats.concurrency, 2);
+    assert_eq!(view.ci_queue_stats.total_jobs, 29);
+    assert_eq!(view.ci_queue_stats.running_jobs, 1);
+    assert_eq!(view.ci_queue_stats.queued_jobs, 1);
+    assert_eq!(view.ci_queue_stats.failed_jobs, 9);
+    assert_eq!(view.ci_queue_stats.skipped_jobs, 9);
+    assert_eq!(view.ci_queue_stats.completed_jobs, 9);
+
+    let dag_job = view
+        .ci_jobs
+        .iter()
+        .find(|j| j.job_id_str == "job-1798605644-bddf6fa2")
+        .expect("dag job");
+    assert_eq!(dag_job.sender, "dev");
+    assert_eq!(dag_job.event_type, "pull_request");
+    assert_eq!(dag_job.stages.len(), 3);
+    assert_eq!(dag_job.stages[0].wave, 0);
+    assert_eq!(dag_job.stages[1].wave, 1);
+    assert_eq!(dag_job.stages[2].wave, 2);
+
+    // Explicit `stats` block wins when non-zero, and Summary hydrates history_scores/letter_grade/bench_summary.
+    let explicit_queue = serde_json::json!({
+        "queue_depth": 4,
+        "concurrency": 3,
+        "stats": {
+            "total_jobs": 30,
+            "running_jobs": 2,
+            "queued_jobs": 4,
+            "completed_jobs": 20,
+            "failed_jobs": 1,
+            "skipped_jobs": 2,
+            "superseded_jobs": 1
+        },
+        "active_jobs": [],
+        "queued_jobs": [],
+        "recent_jobs": (0..30u32).map(|i| serde_json::json!({
+            "job": {
+                "id": format!("job-1798601{:03}-123456{:02x}", i, i),
+                "repo_name": "LMA1980/engine",
+                "ref_name": "refs/heads/main",
+                "commit_sha": format!("def{:04x}", i)
+            },
+            "status": { "state": "passed", "details": { "exit_code": 0 } },
+            "stages": []
+        })).collect::<Vec<_>>()
+    });
+    eng.on_fetch(&FetchKind::CiQueue, Ok(explicit_queue.to_string()), 30);
+    let view2 = eng.store().view();
+    assert_eq!(view2.ci_jobs.len(), 30);
+    assert_eq!(view2.ci_queue_stats.total_jobs, 30);
+    assert_eq!(view2.ci_queue_stats.running_jobs, 2);
+    assert_eq!(view2.ci_queue_stats.queued_jobs, 4);
+    assert_eq!(view2.ci_queue_stats.completed_jobs, 20);
+    assert_eq!(view2.ci_queue_stats.failed_jobs, 1);
+    assert_eq!(view2.ci_queue_stats.skipped_jobs, 2);
+    assert_eq!(view2.ci_queue_stats.superseded_jobs, 1);
+
+    let repo_a = RepoId::new("LMA1980", "engine");
+    let summary_json = serde_json::json!({
+        "owner": "LMA1980",
+        "repo": "engine",
+        "status": "passing",
+        "score": 96,
+        "coverage": 88.5,
+        "bench_delta": 1.2,
+        "recent_scores": [80, 91, 96, 120],
+        "tests_passed": 90,
+        "tests_total": 90,
+        "clippy_warnings": 0,
+        "advisories_count": 0,
+        "bench_summary": "+1.2% throughput",
+        "letter_grade": "A+"
+    });
+    eng.on_fetch_gen(
+        eng.selection_gen(),
+        &FetchKind::Summary(repo_a.clone()),
+        Ok(summary_json.to_string()),
+        40,
+    );
+    let repo_view = eng
+        .store()
+        .view()
+        .repos
+        .into_iter()
+        .find(|r| r.id == repo_a)
+        .expect("repo summary");
+    assert_eq!(repo_view.history_scores, vec![80, 91, 96, 100]);
+    assert_eq!(repo_view.letter_grade, "A+");
+    assert_eq!(repo_view.bench_summary, "+1.2% throughput");
+    assert_eq!(repo_view.tests_passed, 90);
+    assert_eq!(repo_view.tests_total, 90);
+}
+
+#[test]
+fn job_log_raw_tones_and_ci_unredacted_scrubbing_for_sandboxes_logs_and_stats() {
+    use mu_console_protocol::dto::AuthSessionDto;
+    use mu_console_protocol::{
+        CiQueueStats, LogTone, RoleActivationDto, RoleLeaseView, RoleSpecDto, StepUpRequirement,
+    };
+
+    let mut eng = Engine::new(961);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    let baseline_session: AuthSessionDto =
+        serde_json::from_str(OPERATOR_SESSION_JSON).expect("baseline session");
+    eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&baseline_session).unwrap()),
+        5,
+    );
+
+    // Optional /api/sandboxes 404 is swallowed cleanly without DataEvent::Error.
+    let err_fx = eng.on_fetch(
+        &FetchKind::CiSandboxes,
+        Err(HttpError {
+            status: 404,
+            message: "Not Found".into(),
+        }),
+        8,
+    );
+    assert!(err_fx.is_empty());
+
+    // Bare list and `{ "sandboxes": [...] }` envelope both parse.
+    let bare_sandboxes = serde_json::json!([{
+        "profile_name": "KernelSandbox::offline",
+        "backend": "KernelSandbox",
+        "max_pids": 256,
+        "max_slots": 1,
+        "thread_budget": 4,
+        "hardware_target": "x86_64"
+    }]);
+    eng.on_fetch(&FetchKind::CiSandboxes, Ok(bare_sandboxes.to_string()), 10);
+    assert_eq!(eng.store().view().sandboxes.len(), 1);
+    assert_eq!(
+        eng.store().view().sandboxes[0].profile_name,
+        "KernelSandbox::offline"
+    );
+
+    let env_sandboxes = serde_json::json!({
+        "sandboxes": [
+            {
+                "profile_name": "KernelSandbox::offline-65536k",
+                "backend": "KernelSandbox",
+                "max_pids": 256,
+                "max_slots": 1,
+                "thread_budget": 6,
+                "hardware_target": "riscv64"
+            },
+            {
+                "profile_name": "HypervisorSandbox::cd-it-gate",
+                "backend": "HypervisorSandbox",
+                "max_pids": 256,
+                "max_slots": 1,
+                "thread_budget": 2,
+                "hardware_target": "x86_64"
+            }
+        ]
+    });
+    eng.on_fetch(&FetchKind::CiSandboxes, Ok(env_sandboxes.to_string()), 12);
+    assert_eq!(eng.store().view().sandboxes.len(), 2);
+
+    // Seed CI queue + styled ANSI SGR build log.
+    let queue_json = serde_json::json!({
+        "queue_depth": 1,
+        "concurrency": 1,
+        "active_jobs": [{
+            "job": { "id": "501", "repo_name": "LMA1980/engine", "ref_name": "refs/heads/main", "commit_sha": "abc501" },
+            "status": { "state": "running", "details": {} },
+            "stages": []
+        }],
+        "queued_jobs": [],
+        "recent_jobs": []
+    });
+    eng.on_fetch(&FetchKind::CiQueue, Ok(queue_json.to_string()), 15);
+    let raw_ansi = "\x1b[31merror[E0001]: failed\x1b[0m\n\x1b[33mwarning: unused\x1b[0m\n\x1b[32mtest result: ok\x1b[0m\n\n";
+    eng.on_fetch(&FetchKind::JobLog(501), Ok(raw_ansi.into()), 16);
+    let job_view = &eng.store().view().ci_jobs[0];
+    assert_eq!(job_view.total_log_lines, 3);
+    assert_eq!(
+        job_view.raw_log_tones,
+        vec![LogTone::Error, LogTone::Warn, LogTone::Success]
+    );
+    assert_eq!(eng.store().view().ci_queue_stats.running_jobs, 1);
+
+    // Elevating to ci:unredacted.read clears sandboxes, log tones, and total_log_lines, and refetches CiSandboxes.
+    let baseline_role = RoleSpecDto {
+        id: "operator".into(),
+        display_name: Some("Operator".into()),
+        description: "Baseline".into(),
+        activation: RoleActivationDto::pinned_baseline(),
+        step_up: StepUpRequirement::None,
+    };
+    let diag_role = RoleSpecDto {
+        id: "ci-diag".into(),
+        display_name: Some("CI Diag".into()),
+        description: "Timed CI Diag".into(),
+        activation: RoleActivationDto::timed(10, 10),
+        step_up: StepUpRequirement::Passkey,
+    };
+    let mut elev_policies = baseline_session.active_policies.clone();
+    elev_policies.push("ci:unredacted.read".into());
+    let elevated = AuthSessionDto {
+        active_roles: vec![baseline_role, diag_role],
+        leases: vec![RoleLeaseView {
+            role_id: "ci-diag".into(),
+            display_name: Some("CI Diag".into()),
+            activated_at_ms: 20,
+            last_activity_at_ms: 20,
+            hard_ttl_secs: 10,
+            idle_ttl_secs: 10,
+            seconds_remaining: 10,
+            hard_expires_at_ms: 10_020,
+            idle_timer: 10,
+            idle_expires_at_ms: 10_020,
+            ..RoleLeaseView::default()
+        }],
+        active_policies: elev_policies,
+        ..baseline_session.clone()
+    };
+    let elev_fx = eng.on_fetch(
+        &FetchKind::AuthElevateFinish {
+            role_id: "ci-diag".into(),
+            assertion_json: "{}".into(),
+        },
+        Ok(serde_json::to_string(&elevated).unwrap()),
+        20,
+    );
+    assert!(elev_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiSandboxes,
+            ..
+        }
+    )));
+    let v_elev = eng.store().view();
+    assert!(v_elev.sandboxes.is_empty());
+    assert!(v_elev.ci_jobs[0].raw_log_tones.is_empty());
+    assert_eq!(v_elev.ci_jobs[0].total_log_lines, 0);
+
+    // Re-hydrate and verify timed lease expiry scrubs sandboxes/tones/totals again and refetches CiSandboxes.
+    eng.on_fetch(&FetchKind::CiSandboxes, Ok(bare_sandboxes.to_string()), 25);
+    eng.on_fetch(&FetchKind::JobLog(501), Ok(raw_ansi.into()), 26);
+    let exp_fx = eng.tick(10_020);
+    assert!(exp_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiSandboxes,
+            ..
+        }
+    )));
+    let v_exp = eng.store().view();
+    assert!(v_exp.sandboxes.is_empty());
+    assert!(v_exp.ci_jobs[0].raw_log_tones.is_empty());
+    assert_eq!(v_exp.ci_jobs[0].total_log_lines, 0);
+
+    // Dropping ci:jobs.read + ci:queue.read resets ci_queue_stats to default.
+    let mut reduced = baseline_session;
+    reduced
+        .active_policies
+        .retain(|p| p != "ci:jobs.read" && p != "ci:queue.read");
+    eng.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&reduced).unwrap()),
+        10_030,
+    );
+    assert_eq!(eng.store().view().ci_queue_stats, CiQueueStats::default());
+    assert!(eng.store().view().ci_jobs.is_empty());
+}
+
+#[test]
+fn cancel_job_enforces_policy_resolves_job_id_str_and_updates_queue_stats() {
+    use mu_console_protocol::dto::{parse_job_id_str, AuthSessionDto};
+    use mu_console_protocol::StageState;
+
+    let job_str = "job-1798605644-bddf6fa2";
+    let job_id = parse_job_id_str(job_str);
+    let queued_str = "job-1798605645-000000aa";
+    let queued_id = parse_job_id_str(queued_str);
+    let queue_json = serde_json::json!({
+        "queue_depth": 1,
+        "concurrency": 2,
+        "active_jobs": [{
+            "job": { "id": job_str, "repo_name": "LMA1980/engine", "ref_name": "refs/heads/feat/x", "commit_sha": "bddf6fa2" },
+            "status": { "state": "running", "details": {} },
+            "stages": [
+                { "id": "fmt", "name": "FMT", "status": { "state": "passed", "details": {} } },
+                { "id": "clippy", "name": "CLIPPY", "status": { "state": "running", "details": {} } },
+                { "id": "test", "name": "TEST", "status": { "state": "pending", "details": {} } }
+            ]
+        }],
+        "queued_jobs": [{
+            "job": { "id": queued_str, "repo_name": "LMA1980/engine", "ref_name": "refs/heads/feat/y", "commit_sha": "000000aa" },
+            "status": { "state": "queued", "details": {} },
+            "stages": [
+                { "id": "fmt", "name": "FMT", "status": { "state": "pending", "details": {} } }
+            ]
+        }],
+        "recent_jobs": []
+    });
+
+    // Without ci:jobs.restart -> HTTP 403 error and no mutation.
+    let mut eng_ro = Engine::new(962);
+    eng_ro.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    let mut ro_session: AuthSessionDto =
+        serde_json::from_str(OPERATOR_SESSION_JSON).expect("session");
+    ro_session
+        .active_policies
+        .retain(|p| p != "ci:jobs.restart");
+    eng_ro.on_fetch(
+        &FetchKind::AuthSession,
+        Ok(serde_json::to_string(&ro_session).unwrap()),
+        5,
+    );
+    eng_ro.on_fetch(&FetchKind::CiQueue, Ok(queue_json.to_string()), 10);
+    let denied_fx = eng_ro.handle(
+        UiCommand::CancelJob {
+            job_id,
+            reason: Some("nope".into()),
+        },
+        20,
+    );
+    assert!(denied_fx.iter().any(|e| matches!(
+        e,
+        Effect::Post(DataEvent::Error(UiError::Http { status: 403, .. }))
+    )));
+    assert_eq!(eng_ro.store().view().ci_jobs[0].queue_state, "Active");
+
+    // With ci:jobs.restart -> POST resolves full job_id_str, transitions stages & queue stats, queues CiQueue.
+    let mut eng = Engine::new(963);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    resolve_operator_session(&mut eng, 5);
+    eng.on_fetch(&FetchKind::CiQueue, Ok(queue_json.to_string()), 10);
+    let cancel_fx = eng.handle(
+        UiCommand::CancelJob {
+            job_id,
+            reason: Some("Superseded by rebase".into()),
+        },
+        20,
+    );
+    assert!(cancel_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CancelJob { job_id: id, .. },
+            url,
+        } if *id == job_id && url == "/api/jobs/job-1798605644-bddf6fa2/cancel"
+    )));
+    assert!(cancel_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CiQueue,
+            ..
+        }
+    )));
+    let v = eng.store().view();
+    assert_eq!(v.ci_queue_stats.running_jobs, 0);
+    assert_eq!(v.ci_queue_stats.queued_jobs, 1);
+    assert_eq!(v.ci_queue_stats.queue_depth, 1);
+    assert_eq!(v.ci_queue_stats.skipped_jobs, 1);
+    let active = v
+        .ci_jobs
+        .iter()
+        .find(|j| j.job_id == job_id)
+        .expect("active job");
+    assert_eq!(active.queue_state, "Skipped");
+    assert_eq!(active.stages[0].state, StageState::Passed);
+    assert_eq!(active.stages[1].state, StageState::Skipped);
+    assert_eq!(
+        active.stages[1].error.as_deref(),
+        Some("Superseded by rebase")
+    );
+    assert_eq!(active.stages[2].state, StageState::Skipped);
+
+    // Cancelling a queued job decrements both queued_jobs and queue_depth.
+    eng.handle(
+        UiCommand::CancelJob {
+            job_id: queued_id,
+            reason: None,
+        },
+        30,
+    );
+    let v2 = eng.store().view();
+    assert_eq!(v2.ci_queue_stats.queued_jobs, 0);
+    assert_eq!(v2.ci_queue_stats.queue_depth, 0);
+    assert_eq!(v2.ci_queue_stats.skipped_jobs, 2);
+}
+
+#[test]
+fn periodic_polling_metrics_window_live_pause_refresh_and_sse_topology_cd_refetches() {
+    use crate::engine::LIVE_PERIODIC_POLL_MS;
+    use mu_console_protocol::{CdSubView, ModelRunnerSubView};
+
+    let mut eng = Engine::new(964);
+    eng.handle(UiCommand::Configure(WorkerConfig::default()), 0);
+    resolve_operator_session(&mut eng, 5);
+    eng.on_fetch(&FetchKind::Repos, Ok(REPOS.into()), 10);
+    eng.on_stream_open(StreamId::Ci, 10);
+    eng.on_stream_open(StreamId::Cd, 10);
+    let repo_a = RepoId::new("LMA1980", "engine");
+
+    // 1. Periodic 10s polling on WorkerNodes, ObsMetrics (?window=24h), MrStatus, MrConnection.
+    eng.handle(
+        UiCommand::SelectSubView(SubView::Ci(CiSubView::WorkerNodes)),
+        100,
+    );
+    eng.on_fetch(&FetchKind::ClusterNodes, Ok("[]".into()), 101);
+    let node_poll = eng.tick(LIVE_PERIODIC_POLL_MS);
+    assert!(node_poll.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ClusterNodes,
+            ..
+        }
+    )));
+
+    let win_fx = eng.handle(
+        UiCommand::SetMetricsWindow {
+            window: "24h".into(),
+        },
+        LIVE_PERIODIC_POLL_MS + 100,
+    );
+    assert_eq!(eng.store().view().metrics_window, "24h");
+    assert!(win_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsMetrics,
+            url,
+        } if url == "/api/obs/v1/metrics/timeseries?window=24h"
+    )));
+    eng.on_fetch(
+        &FetchKind::ObsMetrics,
+        Ok("[]".into()),
+        LIVE_PERIODIC_POLL_MS + 101,
+    );
+    eng.handle(
+        UiCommand::SelectSubView(SubView::Observability(ObservabilitySubView::Metrics)),
+        LIVE_PERIODIC_POLL_MS + 110,
+    );
+    eng.on_fetch(
+        &FetchKind::ObsMetrics,
+        Ok("[]".into()),
+        LIVE_PERIODIC_POLL_MS + 111,
+    );
+    let metrics_poll = eng.tick(LIVE_PERIODIC_POLL_MS * 2);
+    assert!(metrics_poll.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::ObsMetrics,
+            url,
+        } if url == "/api/obs/v1/metrics/timeseries?window=24h"
+    )));
+
+    eng.handle(
+        UiCommand::SelectSubView(SubView::ModelRunner(ModelRunnerSubView::RuntimeQueue)),
+        LIVE_PERIODIC_POLL_MS * 2 + 10,
+    );
+    eng.on_fetch(
+        &FetchKind::MrStatus,
+        Ok("{}".into()),
+        LIVE_PERIODIC_POLL_MS * 2 + 11,
+    );
+    let mr_status_poll = eng.tick(LIVE_PERIODIC_POLL_MS * 3);
+    assert!(mr_status_poll.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::MrStatus,
+            ..
+        }
+    )));
+
+    eng.handle(
+        UiCommand::SelectSubView(SubView::ModelRunner(ModelRunnerSubView::ConnectionVpn)),
+        LIVE_PERIODIC_POLL_MS * 3 + 10,
+    );
+    eng.on_fetch(
+        &FetchKind::MrConnection,
+        Ok("{}".into()),
+        LIVE_PERIODIC_POLL_MS * 3 + 11,
+    );
+    let mr_conn_poll = eng.tick(LIVE_PERIODIC_POLL_MS * 4);
+    assert!(mr_conn_poll.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::MrConnection,
+            ..
+        }
+    )));
+
+    // 2. SetLivePaused suppresses both tick polling and SSE mutations/refetches.
+    eng.handle(
+        UiCommand::SetLivePaused { paused: true },
+        LIVE_PERIODIC_POLL_MS * 4 + 10,
+    );
+    assert!(eng.store().view().live_paused);
+    let paused_tick = eng.tick(LIVE_PERIODIC_POLL_MS * 5);
+    assert!(!paused_tick.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::MrConnection,
+            ..
+        }
+    )));
+    let paused_sse = eng.on_stream_chunk(
+        StreamId::Ci,
+        b"event: job_stage_changed\ndata: {\"owner\":\"LMA1980\",\"repo\":\"engine\",\"job_id\":77,\"ref\":\"feat/a\",\"stage\":\"clippy\",\"state\":\"running\",\"fabric_rev\":2}\n\n",
+        LIVE_PERIODIC_POLL_MS * 5 + 5,
+    );
+    assert!(paused_sse.is_empty());
+
+    // Manual RefreshActive bypasses in_flight_gets even when a request is already open.
+    let refresh_fx = eng.handle(UiCommand::RefreshActive, LIVE_PERIODIC_POLL_MS * 5 + 10);
+    assert!(refresh_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::MrConnection,
+            ..
+        }
+    )));
+
+    // Resuming live clears live_paused and reconciles the active subview.
+    let resume_fx = eng.handle(
+        UiCommand::SetLivePaused { paused: false },
+        LIVE_PERIODIC_POLL_MS * 5 + 20,
+    );
+    assert!(!eng.store().view().live_paused);
+    assert!(resume_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::MrConnection,
+            ..
+        }
+    )));
+
+    // 3. StreamId::Ci job_stage_changed triggers Topology + Summary; StreamId::Cd triggers CdRuns.
+    eng.on_fetch(
+        &FetchKind::Topology(repo_a.clone()),
+        Ok(TOPOLOGY.into()),
+        LIVE_PERIODIC_POLL_MS * 5 + 30,
+    );
+    eng.on_fetch(
+        &FetchKind::Summary(repo_a.clone()),
+        Ok(r#"{"owner":"LMA1980","repo":"engine","status":"passing","score":90}"#.into()),
+        LIVE_PERIODIC_POLL_MS * 5 + 31,
+    );
+    let ci_sse_fx = eng.on_stream_chunk(
+        StreamId::Ci,
+        b"event: job_stage_changed\ndata: {\"owner\":\"LMA1980\",\"repo\":\"engine\",\"job_id\":77,\"ref\":\"feat/a\",\"stage\":\"clippy\",\"state\":\"running\",\"fabric_rev\":3}\n\n",
+        LIVE_PERIODIC_POLL_MS * 5 + 40,
+    );
+    assert!(ci_sse_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::Topology(r),
+            ..
+        } if *r == repo_a
+    )));
+    assert!(ci_sse_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::Summary(r),
+            ..
+        } if *r == repo_a
+    )));
+
+    eng.handle(
+        UiCommand::SelectSubView(SubView::Cd(CdSubView::Pipelines)),
+        LIVE_PERIODIC_POLL_MS * 5 + 50,
+    );
+    let cd_sse_fx = eng.on_stream_chunk(
+        StreamId::Cd,
+        b"event: it_progress\ndata: {\"deployment_id\":\"dep-cd-1\",\"test_name\":\"smoke\",\"critical\":true,\"state\":\"passed\",\"duration_ms\":100,\"timestamp_epoch_ms\":500}\n\n",
+        LIVE_PERIODIC_POLL_MS * 5 + 60,
+    );
+    assert!(cd_sse_fx.iter().any(|e| matches!(
+        e,
+        Effect::Fetch {
+            kind: FetchKind::CdRuns { repo, .. },
+            ..
+        } if *repo == repo_a
     )));
 }
